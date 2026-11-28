@@ -1810,6 +1810,8 @@ pub fn run() {
             commands::t3code::promote_t3code_provider_account,
             commands::t3code::upsert_t3code_provider_instance,
             commands::t3code::remove_t3code_provider_instance,
+            commands::t3code::set_t3code_provider_instance_enabled,
+            commands::t3code::rename_t3code_provider_instance,
             commands::t3code::refresh_t3code_provider_account_quota,
             // T3 Code Instance Commands
             commands::t3code_instance::t3code_get_instance_defaults,

@@ -33,6 +33,13 @@ pub const PLATFORM_GROK: &str = "grok";
 pub const PLATFORM_MINIMAXCODE: &str = "minimaxcode";
 pub const PLATFORM_QODER: &str = "qoder";
 pub const PLATFORM_QODER_CN: &str = "qoder_cn";
+pub const PLATFORM_OPENCODE: &str = "opencode";
+pub const PLATFORM_PI: &str = "pi";
+pub const PLATFORM_ACP_REGISTRY: &str = "acpRegistry";
+pub const PLATFORM_CURSOR: &str = "cursor";
+pub const PLATFORM_KIRO: &str = "kiro";
+pub const PLATFORM_MUSE: &str = "muse";
+pub const PLATFORM_FX: &str = "fx";
 const T3_DRIVER_ACP_REGISTRY: &str = "acpRegistry";
 const T3_DRIVER_GROK: &str = "grok";
 
@@ -49,6 +56,33 @@ pub const EXTENDED_ACCOUNT_PLATFORMS: &[&str] = &[
 
 pub fn is_extended_platform(platform: &str) -> bool {
     EXTENDED_ACCOUNT_PLATFORMS.contains(&platform)
+}
+
+pub fn is_valid_t3_instance_id(instance_id: &str) -> bool {
+    let mut chars = instance_id.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    instance_id.len() <= 64
+        && first.is_ascii_alphabetic()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+}
+
+pub fn is_t3_builtin_default_instance(instance_id: &str, raw_driver: &str) -> bool {
+    instance_id == raw_driver
+        && matches!(
+            raw_driver,
+            DRIVER_CODEX
+                | DRIVER_ANTIGRAVITY
+                | DRIVER_CLAUDE
+                | T3_DRIVER_GROK
+                | PLATFORM_OPENCODE
+                | PLATFORM_PI
+                | PLATFORM_CURSOR
+                | PLATFORM_KIRO
+                | PLATFORM_MUSE
+                | PLATFORM_FX
+        )
 }
 
 pub fn t3_raw_driver_for_platform(platform: &str) -> Option<&'static str> {
@@ -68,6 +102,38 @@ pub fn t3_raw_driver_for_platform(platform: &str) -> Option<&'static str> {
     }
 }
 
+pub fn raw_t3_driver_for_workspace_driver<'a>(
+    driver: &'a str,
+    raw_driver: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(raw) = raw_driver.map(str::trim).filter(|raw| is_valid_t3_instance_id(raw)) {
+        return Some(raw);
+    }
+    t3_raw_driver_for_platform(driver).or(match driver {
+        PLATFORM_OPENCODE
+        | PLATFORM_PI
+        | PLATFORM_ACP_REGISTRY
+        | PLATFORM_CURSOR
+        | PLATFORM_KIRO
+        | PLATFORM_MUSE
+        | PLATFORM_FX => Some(driver),
+        _ => None,
+    })
+}
+
+pub fn infer_workspace_driver_from_t3_entry(
+    instance_id: &str,
+    raw_driver: &str,
+    entry: Option<&Map<String, Value>>,
+    persisted: &PersistedBindingsMap,
+) -> Option<String> {
+    if !is_valid_t3_instance_id(instance_id) || !is_valid_t3_instance_id(raw_driver) {
+        return None;
+    }
+    infer_platform_from_t3_entry(instance_id, raw_driver, entry, persisted)
+        .or_else(|| Some(raw_driver.to_string()))
+}
+
 pub fn default_display_name(platform: &str) -> &'static str {
     match platform {
         DRIVER_CODEX => "Codex",
@@ -81,6 +147,13 @@ pub fn default_display_name(platform: &str) -> &'static str {
         PLATFORM_MINIMAXCODE => "MiniMax Code",
         PLATFORM_QODER => "Qoder",
         PLATFORM_QODER_CN => "Qoder CN",
+        PLATFORM_OPENCODE => "OpenCode",
+        PLATFORM_PI => "Pi",
+        PLATFORM_ACP_REGISTRY => "ACP",
+        PLATFORM_CURSOR => "Cursor",
+        PLATFORM_KIRO => "Kiro",
+        PLATFORM_MUSE => "Muse",
+        PLATFORM_FX => "fx",
         _ => "Provider",
     }
 }
@@ -1671,5 +1744,43 @@ mod tests {
             credit_suite_plan(Some("UNKNOWN"), None, Some(&bonus), false),
             None
         );
+    }
+
+    #[test]
+    fn workspace_driver_enumeration_keeps_account_whitelist_strict_while_exposing_cli_and_acp() {
+        let persisted = PersistedBindingsMap::new();
+        let custom_acp = json!({
+            "driver": "acpRegistry",
+            "displayName": "Custom ACP",
+            "enabled": true,
+            "config": {
+                "source": "local",
+                "commandPath": "/usr/local/bin/custom-acp",
+                "commandArgs": ["acp"]
+            }
+        });
+        assert_eq!(
+            infer_platform_from_t3_entry("custom-acp", "acpRegistry", custom_acp.as_object(), &persisted),
+            None
+        );
+        assert_eq!(
+            infer_workspace_driver_from_t3_entry("custom-acp", "acpRegistry", custom_acp.as_object(), &persisted),
+            Some("acpRegistry".to_string())
+        );
+        assert_eq!(
+            infer_workspace_driver_from_t3_entry("pi", "pi", None, &persisted),
+            Some("pi".to_string())
+        );
+        assert_eq!(
+            infer_workspace_driver_from_t3_entry("opencode-alt", "opencode", None, &persisted),
+            Some("opencode".to_string())
+        );
+        assert!(is_t3_builtin_default_instance("pi", "pi"));
+        assert!(is_t3_builtin_default_instance("opencode", "opencode"));
+        assert!(!is_t3_builtin_default_instance("opencode-alt", "opencode"));
+        assert!(!is_t3_builtin_default_instance("acpRegistry", "acpRegistry"));
+        assert!(!is_valid_t3_instance_id("../bad"));
+        assert!(!is_valid_t3_instance_id("1starts_with_digit"));
+        assert!(is_valid_t3_instance_id("opencode-carbon_1"));
     }
 }

@@ -145,10 +145,265 @@ fn provider_cache_path(state_dir: &Path, instance_id: &str) -> PathBuf {
 }
 
 fn remove_provider_status_cache(state_dir: &Path, instance_id: &str) {
+    if !extensions::is_valid_t3_instance_id(instance_id) {
+        return;
+    }
     let cache_path = provider_cache_path(state_dir, instance_id);
     if cache_path.is_file() {
         let _ = fs::remove_file(cache_path);
     }
+}
+
+pub(super) fn resolve_entry_enabled(
+    instance_id: &str,
+    raw_driver: &str,
+    entry: Option<&Map<String, Value>>,
+) -> bool {
+    let top = entry.and_then(|e| e.get("enabled")).and_then(Value::as_bool);
+    let cfg = entry
+        .and_then(|e| e.get("config"))
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("enabled"))
+        .and_then(Value::as_bool);
+    if top == Some(false) || cfg == Some(false) {
+        return false;
+    }
+    if top == Some(true) || cfg == Some(true) {
+        return true;
+    }
+    if extensions::is_t3_builtin_default_instance(instance_id, raw_driver) {
+        matches!(raw_driver, DRIVER_CODEX | DRIVER_CLAUDE)
+    } else {
+        entry.is_some()
+    }
+}
+
+pub(super) fn entry_has_custom_routing(
+    instance_id: &str,
+    driver: &str,
+    entry: Option<&Map<String, Value>>,
+    persisted: &PersistedBindingsMap,
+) -> bool {
+    if persisted
+        .get(instance_id)
+        .is_some_and(|saved| !saved.unlinked && !saved.account_id.is_empty())
+    {
+        return false;
+    }
+    let Some(entry_obj) = entry else {
+        return false;
+    };
+    let config_obj = entry_obj.get("config").and_then(Value::as_object);
+    if let Some(cfg) = config_obj {
+        let has_launch_args = match cfg.get("launchArgs") {
+            Some(Value::String(text)) => !text.trim().is_empty(),
+            Some(Value::Array(items)) => !items.is_empty(),
+            _ => false,
+        };
+        if has_launch_args {
+            return true;
+        }
+        if cfg
+            .get("customModels")
+            .and_then(Value::as_array)
+            .is_some_and(|models| !models.is_empty())
+        {
+            return true;
+        }
+        for key in ["baseUrl", "apiBaseUrl", "endpoint", "modelProvider"] {
+            if cfg
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|val| !val.trim().is_empty())
+            {
+                return true;
+            }
+        }
+        if driver == DRIVER_ANTIGRAVITY
+            && cfg
+                .get("authMethod")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|mode| !mode.is_empty() && mode != "oauth-personal")
+        {
+            return true;
+        }
+    }
+    if let Some(items) = entry_obj.get("environment").and_then(Value::as_array) {
+        for item in items {
+            let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = raw_name.trim().to_ascii_uppercase();
+            if name.is_empty()
+                || matches!(
+                    name.as_str(),
+                    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+                        | "COCKPIT_T3_PROVIDER_GENERATION"
+                        | "COCKPIT_T3_RUNTIME_PATH"
+                        | "CODEBUDDY_INTERNET_ENVIRONMENT"
+                )
+            {
+                continue;
+            }
+            let raw_val = item.get("value").and_then(Value::as_str).unwrap_or("");
+            if raw_val.replace('\\', "/").contains("/providers/cockpit/") {
+                continue;
+            }
+            let has_val = !raw_val.trim().is_empty()
+                || item.get("secret").and_then(Value::as_bool) == Some(true)
+                || item.get("valueRedacted").and_then(Value::as_bool) == Some(true);
+            if !has_val {
+                continue;
+            }
+            if name.ends_with("_BASE_URL")
+                || name.ends_with("_API_URL")
+                || name.ends_with("_ENDPOINT")
+                || name.ends_with("_API_KEY")
+                || name.ends_with("_AUTH_TOKEN")
+                || name.ends_with("_BEARER_TOKEN")
+                || name.starts_with("OPENAI_")
+                || name.starts_with("ANTHROPIC_")
+                || name.starts_with("GOOGLE_CLOUD_")
+                || name == "GOOGLE_APPLICATION_CREDENTIALS"
+                || name == "AGY_ADC_AUTH"
+                || name.starts_with("VERTEX_")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn sanitize_http_origin(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    let scheme = url.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    match url.port() {
+        Some(port) => Some(format!("{scheme}://{host}:{port}")),
+        None => Some(format!("{scheme}://{host}")),
+    }
+}
+
+fn extract_http_origin_from_text(text: &str) -> Option<String> {
+    for prefix in ["https://", "http://"] {
+        let mut rest = text;
+        while let Some(idx) = rest.find(prefix) {
+            let candidate_slice = &rest[idx..];
+            let end = candidate_slice
+                .find(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\' | ',' | ';' | ')' | ']')
+                })
+                .unwrap_or(candidate_slice.len());
+            if let Some(origin) = sanitize_http_origin(&candidate_slice[..end]) {
+                return Some(origin);
+            }
+            rest = &candidate_slice[prefix.len()..];
+        }
+    }
+    None
+}
+
+fn sanitize_executable_basename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(|ch| matches!(ch, '"' | '\''));
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed.rsplit(['/', '\\']).next()?.trim();
+    if base.is_empty()
+        || matches!(base, "." | "..")
+        || base.len() > 64
+        || base.contains(['?', '&', '=', '@', ':'])
+    {
+        return None;
+    }
+    Some(base.to_string())
+}
+
+fn extract_sanitized_endpoint_summary(
+    entry: Option<&Map<String, Value>>,
+    is_cockpit_bound: bool,
+) -> Option<String> {
+    if is_cockpit_bound {
+        return None;
+    }
+    let entry_obj = entry?;
+    if let Some(items) = entry_obj.get("environment").and_then(Value::as_array) {
+        for item in items {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let upper = name.trim().to_ascii_uppercase();
+            if upper.ends_with("_BASE_URL")
+                || upper.ends_with("_API_URL")
+                || upper.ends_with("_ENDPOINT")
+            {
+                if let Some(val) = item.get("value").and_then(Value::as_str) {
+                    if let Some(origin) = sanitize_http_origin(val) {
+                        return Some(origin);
+                    }
+                }
+            }
+        }
+    }
+    let config_obj = entry_obj.get("config").and_then(Value::as_object);
+    if let Some(cfg) = config_obj {
+        for key in ["baseUrl", "apiBaseUrl", "endpoint"] {
+            if let Some(val) = cfg.get(key).and_then(Value::as_str) {
+                if let Some(origin) = sanitize_http_origin(val) {
+                    return Some(origin);
+                }
+            }
+        }
+        match cfg.get("launchArgs") {
+            Some(Value::String(text)) => {
+                if let Some(origin) = extract_http_origin_from_text(text) {
+                    return Some(origin);
+                }
+            }
+            Some(Value::Array(items)) => {
+                for arg in items.iter().filter_map(Value::as_str) {
+                    if let Some(origin) = extract_http_origin_from_text(arg) {
+                        return Some(origin);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(cmd_path) = cfg.get("commandPath").and_then(Value::as_str) {
+            if let Some(base) = sanitize_executable_basename(cmd_path) {
+                if base.eq_ignore_ascii_case("node") || base.eq_ignore_ascii_case("node.exe") {
+                    if let Some(script_base) = cfg
+                        .get("commandArgs")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .find(|arg| {
+                            let lower = arg.to_ascii_lowercase();
+                            lower.ends_with(".mjs")
+                                || lower.ends_with(".cjs")
+                                || lower.ends_with(".js")
+                        })
+                        .and_then(sanitize_executable_basename)
+                    {
+                        return Some(script_base);
+                    }
+                }
+                return Some(base);
+            }
+        }
+        if let Some(bin_path) = cfg.get("binaryPath").and_then(Value::as_str) {
+            if let Some(base) = sanitize_executable_basename(bin_path) {
+                return Some(base);
+            }
+        }
+    }
+    None
 }
 
 fn normalize_loopback_origin(raw: &str) -> Option<String> {
@@ -172,10 +427,26 @@ fn parse_provider_cache_value(
     instance_id: &str,
     driver: &str,
     config_obj: Option<&Map<String, Value>>,
+    has_custom_routing: bool,
     source: &str,
 ) -> Option<T3CodeProviderRuntimeView> {
-    if value.get("driver").and_then(Value::as_str) != Some(driver) {
-        return None;
+    if let Some(cached_driver) = value.get("driver").and_then(Value::as_str) {
+        if cached_driver != driver {
+            return None;
+        }
+    } else {
+        if value
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .is_some_and(|cached_id| cached_id != instance_id)
+        {
+            return None;
+        }
+        if value.get("status").and_then(Value::as_str).is_none()
+            && value.get("models").and_then(Value::as_array).is_none()
+        {
+            return None;
+        }
     }
     let auth = value.get("auth");
     let auth_status = auth
@@ -241,18 +512,22 @@ fn parse_provider_cache_value(
                     PathBuf::from(p)
                 }
             })
-            .unwrap_or_else(codex_account::get_codex_home);
-        let is_managed = fs::read_to_string(dir.join("config.toml"))
-            .is_ok_and(|cfg| codex_local_access::is_cockpit_managed_local_access_config(&cfg));
-        if is_managed {
-            match (
-                endpoint.and_then(normalize_loopback_origin),
-                codex_account::configured_provider_base_url(&dir)
-                    .as_deref()
-                    .and_then(normalize_loopback_origin),
-            ) {
-                (Some(a), Some(b)) => a == b,
-                _ => false,
+            .or_else(|| (!has_custom_routing).then(codex_account::get_codex_home));
+        if let Some(dir) = dir {
+            let is_managed = fs::read_to_string(dir.join("config.toml"))
+                .is_ok_and(|cfg| codex_local_access::is_cockpit_managed_local_access_config(&cfg));
+            if is_managed {
+                match (
+                    endpoint.and_then(normalize_loopback_origin),
+                    codex_account::configured_provider_base_url(&dir)
+                        .as_deref()
+                        .and_then(normalize_loopback_origin),
+                ) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                }
+            } else {
+                false
             }
         } else {
             false
@@ -283,11 +558,22 @@ fn read_provider_cache_runtime(
     instance_id: &str,
     driver: &str,
     config_obj: Option<&Map<String, Value>>,
+    has_custom_routing: bool,
 ) -> Option<T3CodeProviderRuntimeView> {
+    if !extensions::is_valid_t3_instance_id(instance_id) {
+        return None;
+    }
     let cache_path = provider_cache_path(state_dir, instance_id);
     let raw = fs::read_to_string(cache_path).ok()?;
     let value = serde_json::from_str::<Value>(&raw).ok()?;
-    parse_provider_cache_value(&value, instance_id, driver, config_obj, "cache")
+    parse_provider_cache_value(
+        &value,
+        instance_id,
+        driver,
+        config_obj,
+        has_custom_routing,
+        "cache",
+    )
 }
 
 pub fn read_provider_runtime_status(t3_instance_id: &str) -> Vec<T3CodeProviderRuntimeView> {
@@ -301,12 +587,33 @@ pub fn read_provider_runtime_status(t3_instance_id: &str) -> Vec<T3CodeProviderR
     let Ok(settings) = read_t3_settings_json(&state_dir) else {
         return Vec::new();
     };
-    settings["providerInstances"].as_object().into_iter().flat_map(|entries| entries.iter())
-        .filter(|(id, entry)| entry["enabled"] != false && !id.contains(['/', '\\'])
-            && !matches!(id.as_str(), "." | ".."))
-        .filter_map(|(id, entry)| read_provider_cache_runtime(
-            &state_dir, id, entry["driver"].as_str()?, entry["config"].as_object(),
-        ))
+    let persisted = load_persisted_bindings(&state_dir);
+    settings["providerInstances"]
+        .as_object()
+        .into_iter()
+        .flat_map(|entries| entries.iter())
+        .filter(|(id, _)| extensions::is_valid_t3_instance_id(id))
+        .filter_map(|(id, entry)| {
+            let entry_obj = entry.as_object()?;
+            let raw_driver = entry_obj.get("driver").and_then(Value::as_str)?;
+            if !resolve_entry_enabled(id, raw_driver, Some(entry_obj)) {
+                return None;
+            }
+            let logical_driver = extensions::infer_workspace_driver_from_t3_entry(
+                id,
+                raw_driver,
+                Some(entry_obj),
+                &persisted,
+            )?;
+            let custom = entry_has_custom_routing(id, &logical_driver, Some(entry_obj), &persisted);
+            read_provider_cache_runtime(
+                &state_dir,
+                id,
+                raw_driver,
+                entry_obj.get("config").and_then(Value::as_object),
+                custom,
+            )
+        })
         .collect()
 }
 
@@ -905,6 +1212,7 @@ fn detect_bound_account_from_disk(
     driver: &str,
     antigravity_email: Option<&str>,
     config_obj: Option<&Map<String, Value>>,
+    has_custom_routing: bool,
     persisted: &PersistedBindingsMap,
     candidates: &[T3CodeBindableAccountView],
 ) -> (Option<T3CodeBindableAccountView>, Option<String>) {
@@ -929,6 +1237,9 @@ fn detect_bound_account_from_disk(
 
     match driver {
         DRIVER_ANTIGRAVITY => {
+            if has_custom_routing {
+                return (None, None);
+            }
             let Some(email) = antigravity_email else {
                 return (None, None);
             };
@@ -941,15 +1252,20 @@ fn detect_bound_account_from_disk(
             (account, Some(email.to_owned()))
         }
         DRIVER_CODEX => {
-            let dir = config_path("homePath")
+            let Some(dir) = config_path("homePath")
                 .or_else(|| config_path("shadowHomePath"))
-                .unwrap_or_else(codex_account::get_codex_home);
+                .or_else(|| (!has_custom_routing).then(codex_account::get_codex_home))
+            else {
+                return (None, None);
+            };
             detect_codex_binding(&dir, saved, candidates)
         }
         DRIVER_CLAUDE => {
-            let Some(dir) = config_path("homePath")
-                .or_else(|| claude_account::get_default_claude_code_config_dir().ok())
-            else {
+            let Some(dir) = config_path("homePath").or_else(|| {
+                (!has_custom_routing)
+                    .then(|| claude_account::get_default_claude_code_config_dir().ok())
+                    .flatten()
+            }) else {
                 return (None, None);
             };
             detect_claude_binding(&dir, saved, candidates)
@@ -1134,21 +1450,44 @@ pub fn get_provider_workspace(
         .cloned()
         .unwrap_or_default();
 
-    let mut ordered_ids: Vec<(String, String, bool)> = vec![
-        (DRIVER_CODEX.to_string(), DRIVER_CODEX.to_string(), true),
-        (
-            DRIVER_ANTIGRAVITY.to_string(),
-            DRIVER_ANTIGRAVITY.to_string(),
+    let mut ordered_ids: Vec<(String, String, String, bool)> = Vec::new();
+    for builtin_id in [DRIVER_CODEX, DRIVER_ANTIGRAVITY, DRIVER_CLAUDE] {
+        if let Some(inst_val) = raw_instances.get(builtin_id) {
+            if let Some(raw_driver) = inst_val.get("driver").and_then(Value::as_str) {
+                if let Some(logical_platform) = extensions::infer_workspace_driver_from_t3_entry(
+                    builtin_id,
+                    raw_driver,
+                    inst_val.as_object(),
+                    &persisted,
+                ) {
+                    let is_builtin = extensions::is_t3_builtin_default_instance(builtin_id, raw_driver)
+                        && logical_platform == raw_driver;
+                    ordered_ids.push((
+                        builtin_id.to_string(),
+                        logical_platform,
+                        raw_driver.to_string(),
+                        is_builtin,
+                    ));
+                    continue;
+                }
+            }
+        }
+        ordered_ids.push((
+            builtin_id.to_string(),
+            builtin_id.to_string(),
+            builtin_id.to_string(),
             true,
-        ),
-        (DRIVER_CLAUDE.to_string(), DRIVER_CLAUDE.to_string(), true),
-    ];
+        ));
+    }
 
     for (inst_id, inst_val) in &raw_instances {
+        if ordered_ids.iter().any(|(id, _, _, _)| id == inst_id) {
+            continue;
+        }
         let Some(raw_driver) = inst_val.get("driver").and_then(Value::as_str) else {
             continue;
         };
-        let Some(logical_platform) = extensions::infer_platform_from_t3_entry(
+        let Some(logical_platform) = extensions::infer_workspace_driver_from_t3_entry(
             inst_id,
             raw_driver,
             inst_val.as_object(),
@@ -1156,26 +1495,29 @@ pub fn get_provider_workspace(
         ) else {
             continue;
         };
-        if !ordered_ids.iter().any(|(id, _, _)| id == inst_id) {
-            let is_builtin = inst_id == extensions::PLATFORM_GROK && logical_platform == extensions::PLATFORM_GROK;
-            ordered_ids.push((inst_id.clone(), logical_platform, is_builtin));
-        }
+        let is_builtin = extensions::is_t3_builtin_default_instance(inst_id, raw_driver)
+            && logical_platform == raw_driver;
+        ordered_ids.push((
+            inst_id.clone(),
+            logical_platform,
+            raw_driver.to_string(),
+            is_builtin,
+        ));
     }
 
     let mut provider_instances = Vec::with_capacity(ordered_ids.len());
     let pending_bindings = live::bindings_during_switch(&state_dir);
-    for (instance_id, driver, is_builtin_default) in ordered_ids {
+    for (instance_id, driver, raw_t3_driver, is_builtin_default) in ordered_ids {
         if let Some(previous) = pending_bindings.iter().find(|row| row.instance_id == instance_id) {
             provider_instances.push(previous.clone());
             continue;
         }
+        let raw_entry_present = raw_instances.contains_key(&instance_id);
         let entry = raw_instances.get(&instance_id).and_then(Value::as_object);
         let config_obj = entry
             .and_then(|e| e.get("config"))
             .and_then(Value::as_object);
         let default_display = extensions::default_display_name(&driver);
-        let raw_t3_driver = extensions::t3_raw_driver_for_platform(&driver)
-            .unwrap_or(driver.as_str());
         let display_name = entry
             .and_then(|e| e.get("displayName"))
             .and_then(Value::as_str)
@@ -1193,15 +1535,9 @@ pub fn get_provider_workspace(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
-        let enabled = entry
-            .and_then(|e| e.get("enabled"))
-            .and_then(Value::as_bool)
-            .or_else(|| {
-                config_obj
-                    .and_then(|c| c.get("enabled"))
-                    .and_then(Value::as_bool)
-            })
-            .unwrap_or(true);
+        let enabled = resolve_entry_enabled(&instance_id, &raw_t3_driver, entry);
+        let has_custom_routing =
+            entry_has_custom_routing(&instance_id, &driver, entry, &persisted);
         let home_path = config_obj
             .and_then(|c| c.get("homePath"))
             .and_then(Value::as_str)
@@ -1230,14 +1566,19 @@ pub fn get_provider_workspace(
             .map(String::from);
 
         let antigravity_email = (driver == DRIVER_ANTIGRAVITY
+            && !has_custom_routing
             && auth_method
                 .as_deref()
                 .is_none_or(|mode| mode == "oauth-personal"))
         .then(|| read_antigravity_binding_email(&state_dir, &instance_id))
         .flatten();
-        let (bound, observed_email) = if is_builtin_default && !enabled
-            && persisted.get(&instance_id).is_some_and(|item| item.unlinked)
-        {
+        let unlinked_builtin = is_builtin_default
+            && !enabled
+            && persisted
+                .get(&instance_id)
+                .is_some_and(|item| item.unlinked);
+        let present_in_settings = raw_entry_present && !unlinked_builtin;
+        let (bound, observed_email) = if unlinked_builtin {
             (None, None)
         } else if extensions::is_extended_platform(&driver) {
             let candidates = extra_accounts
@@ -1258,6 +1599,7 @@ pub fn get_provider_workspace(
                 &driver,
                 antigravity_email.as_deref(),
                 config_obj,
+                has_custom_routing,
                 &persisted,
                 match driver.as_str() {
                     DRIVER_CODEX => &codex_accounts,
@@ -1269,6 +1611,7 @@ pub fn get_provider_workspace(
         };
 
         let bound_email_final = observed_email.or_else(|| bound.as_ref().map(|b| b.email.clone()));
+        let endpoint_summary = extract_sanitized_endpoint_summary(entry, bound.is_some());
         let persisted_entry = persisted
             .get(&instance_id)
             .filter(|item| {
@@ -1293,7 +1636,13 @@ pub fn get_provider_workspace(
             .find(|item| item.instance_id == instance_id)
             .cloned()
             .or_else(|| {
-                read_provider_cache_runtime(&state_dir, &instance_id, raw_t3_driver, config_obj)
+                read_provider_cache_runtime(
+                    &state_dir,
+                    &instance_id,
+                    &raw_t3_driver,
+                    config_obj,
+                    has_custom_routing,
+                )
             });
 
         let needs_repair = match driver.as_str() {
@@ -1332,6 +1681,7 @@ pub fn get_provider_workspace(
                                 &instance_id,
                                 &driver,
                                 config_obj,
+                                has_custom_routing,
                                 "cache",
                             );
                         } else if t3_running {
@@ -1340,6 +1690,7 @@ pub fn get_provider_workspace(
                                 &instance_id,
                                 &driver,
                                 config_obj,
+                                has_custom_routing,
                                 "staged",
                             );
                         }
@@ -1399,10 +1750,14 @@ pub fn get_provider_workspace(
         provider_instances.push(T3CodeProviderInstanceView {
             instance_id,
             driver,
+            raw_driver: Some(raw_t3_driver),
             display_name,
             accent_color,
             enabled,
             is_builtin_default,
+            present_in_settings,
+            has_custom_routing,
+            endpoint_summary,
             home_path,
             shadow_home_path,
             auth_method,
@@ -1577,6 +1932,9 @@ pub async fn switch_provider_instance_account(
         .iter()
         .find(|row| row.instance_id == provider_instance_id && row.driver == driver)
         .ok_or_else(|| live::message("switchTargetChanged"))?;
+    if provider.has_custom_routing {
+        return Err(live::message("switchControlRejected"));
+    }
     let accounts = match driver {
         DRIVER_CODEX => &workspace.codex_accounts,
         DRIVER_ANTIGRAVITY => &workspace.antigravity_accounts,
@@ -1756,6 +2114,7 @@ async fn bind_provider_account(
     let settings = read_t3_settings_json(&state_dir)?;
     let raw_driver = extensions::t3_raw_driver_for_platform(driver)
         .ok_or_else(|| live::message("switchTargetChanged"))?;
+    let persisted_bindings = load_persisted_bindings(&state_dir);
     let mut entry = settings["providerInstances"]
         .get(instance_id)
         .cloned()
@@ -1764,6 +2123,9 @@ async fn bind_provider_account(
                 .then(|| json!({ "driver": raw_driver, "enabled": true, "config": {} }))
         })
         .ok_or_else(|| live::message("switchTargetChanged"))?;
+    if entry_has_custom_routing(instance_id, driver, entry.as_object(), &persisted_bindings) {
+        return Err(live::message("switchControlRejected"));
+    }
     let binding = prepare_provider_binding_entry(
         &state_dir, instance_id, driver, account_id, &mut entry, prepare_and_verify,
     ).await?;
@@ -2906,6 +3268,327 @@ pub async fn upsert_provider_instance(
         .map_err(|error| error.to_string())?
 }
 
+fn clear_project_enabled_true_overrides(
+    settings: &mut Value,
+    instance_id: &str,
+) -> Option<Map<String, Value>> {
+    let projects = settings
+        .get_mut("projectSettingsOverrides")
+        .and_then(Value::as_object_mut)?;
+    let mut changed = false;
+    for project in projects.values_mut() {
+        let Some(instances) = project
+            .get_mut("providerInstances")
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        if let Some(override_entry) = instances.get_mut(instance_id).and_then(Value::as_object_mut)
+        {
+            if override_entry.get("enabled") == Some(&Value::Bool(true)) {
+                override_entry.remove("enabled");
+                changed = true;
+            }
+        }
+    }
+    changed.then(|| projects.clone())
+}
+
+fn prepare_metadata_mutation_payload(
+    settings: &mut Value,
+    instance_id: &str,
+    raw_driver: &str,
+    new_enabled: Option<bool>,
+    new_display_name: Option<&str>,
+) -> Result<(Value, bool, Value), String> {
+    let mut entry = match settings["providerInstances"].get(instance_id).cloned() {
+        Some(existing) => existing,
+        None if extensions::is_t3_builtin_default_instance(instance_id, raw_driver) => {
+            json!({ "driver": raw_driver, "config": {} })
+        }
+        None => return Err(live::message("switchTargetChanged")),
+    };
+    let object = entry
+        .as_object_mut()
+        .ok_or_else(|| live::message("switchTargetChanged"))?;
+    if object.get("driver").and_then(Value::as_str) != Some(raw_driver) {
+        return Err(live::message("switchTargetChanged"));
+    }
+    if let Some(enabled) = new_enabled {
+        set_provider_entry_enabled(object, enabled);
+    }
+    if let Some(name) = new_display_name {
+        object.insert("displayName".into(), json!(name));
+    }
+    let effective_enabled = resolve_entry_enabled(instance_id, raw_driver, Some(object));
+    let patch = if new_enabled == Some(false) {
+        clear_project_enabled_true_overrides(settings, instance_id)
+            .map(|overrides| json!({ "projectSettingsOverrides": overrides }))
+            .unwrap_or_else(|| json!({}))
+    } else {
+        json!({})
+    };
+    let instances = settings
+        .as_object_mut()
+        .ok_or_else(|| live::message("switchTargetChanged"))?
+        .entry("providerInstances")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| live::message("switchTargetChanged"))?;
+    instances.insert(instance_id.to_owned(), entry.clone());
+    Ok((entry, effective_enabled, patch))
+}
+
+fn apply_provider_metadata_edit_on_disk(
+    state_dir: &Path,
+    instance_id: &str,
+    raw_driver: &str,
+    new_enabled: Option<bool>,
+    new_display_name: Option<&str>,
+) -> Result<(), String> {
+    let mut settings = read_t3_settings_json(state_dir)?;
+    prepare_metadata_mutation_payload(
+        &mut settings,
+        instance_id,
+        raw_driver,
+        new_enabled,
+        new_display_name,
+    )?;
+    if new_enabled == Some(true) {
+        let mut bindings = load_persisted_bindings(state_dir);
+        if let Some(saved) = bindings.get_mut(instance_id) {
+            if saved.unlinked {
+                if saved.account_id.is_empty() {
+                    bindings.remove(instance_id);
+                } else {
+                    saved.unlinked = false;
+                }
+                save_persisted_bindings(state_dir, &bindings)?;
+            }
+        }
+    }
+    write_t3_settings_json(state_dir, &settings)
+}
+
+async fn mutate_provider_instance_metadata(
+    t3_instance_id: Option<&str>,
+    instance_id: &str,
+    expected_raw_driver: Option<&str>,
+    new_enabled: Option<bool>,
+    new_display_name: Option<&str>,
+) -> Result<T3CodeProviderSwitchView, String> {
+    let instance_id = instance_id.trim().to_owned();
+    if !extensions::is_valid_t3_instance_id(&instance_id) {
+        return Err(live::message("switchTargetChanged"));
+    }
+    let normalized_name = match new_display_name {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(live::message("errors.nameRequired"));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    let id = t3_instance_id.map(str::to_owned);
+    let expected_raw_owned = expected_raw_driver.map(str::to_owned);
+    let target_instance_id = instance_id.clone();
+    let (target_id, state_dir, workspace, row, raw_driver, reservation) =
+        tokio::task::spawn_blocking(move || {
+            let (target_id, state_dir) = resolve_state_dir_for_t3_instance(id.as_deref())?;
+            let reservation = reserve_provider_write(&state_dir)?;
+            let workspace = get_provider_workspace(Some(&target_id))?;
+            let row = workspace
+                .provider_instances
+                .iter()
+                .find(|item| {
+                    let actual_raw = item
+                        .raw_driver
+                        .as_deref()
+                        .or_else(|| extensions::raw_t3_driver_for_workspace_driver(&item.driver, None))
+                        .unwrap_or(item.driver.as_str());
+                    item.instance_id == target_instance_id
+                        && expected_raw_owned
+                            .as_deref()
+                            .is_none_or(|expected| expected == actual_raw)
+                })
+                .cloned()
+                .ok_or_else(|| live::message("switchTargetChanged"))?;
+            let raw_driver = row
+                .raw_driver
+                .clone()
+                .or_else(|| {
+                    extensions::raw_t3_driver_for_workspace_driver(&row.driver, None)
+                        .map(str::to_owned)
+                })
+                .ok_or_else(|| live::message("switchTargetChanged"))?;
+            Ok::<_, String>((target_id, state_dir, workspace, row, raw_driver, reservation))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+
+    let disabling_active = row.enabled && new_enabled == Some(false);
+    let enabling = !row.enabled && new_enabled == Some(true);
+    if workspace.t3_running && disabling_active {
+        live::wait_for_active_runs(&state_dir, &instance_id).await?;
+    }
+
+    let mut applied_live = false;
+    if workspace.t3_running {
+        match live::ProviderControl::connect(&target_id, &state_dir).await {
+            Ok(Some(mut control)) => {
+                if disabling_active {
+                    let _ = control.detach_sessions(&state_dir, &row).await;
+                }
+                let dir_for_read = state_dir.clone();
+                let id_for_read = instance_id.clone();
+                let raw_for_read = raw_driver.clone();
+                let name_for_read = normalized_name.clone();
+                let (entry, effective_enabled, patch) = tokio::task::spawn_blocking(move || {
+                    let mut settings = read_t3_settings_json(&dir_for_read)?;
+                    prepare_metadata_mutation_payload(
+                        &mut settings,
+                        &id_for_read,
+                        &raw_for_read,
+                        new_enabled,
+                        name_for_read.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|error| error.to_string())??;
+
+                control
+                    .update_entry_metadata(
+                        &state_dir,
+                        &instance_id,
+                        &raw_driver,
+                        entry,
+                        patch,
+                        effective_enabled,
+                        normalized_name.as_deref(),
+                    )
+                    .await?;
+                if new_enabled == Some(true) {
+                    let dir_for_bind = state_dir.clone();
+                    let id_for_bind = instance_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let mut bindings = load_persisted_bindings(&dir_for_bind);
+                        if let Some(saved) = bindings.get_mut(&id_for_bind) {
+                            if saved.unlinked {
+                                if saved.account_id.is_empty() {
+                                    bindings.remove(&id_for_bind);
+                                } else {
+                                    saved.unlinked = false;
+                                }
+                                save_persisted_bindings(&dir_for_bind, &bindings)?;
+                            }
+                        }
+                        Ok::<(), String>(())
+                    })
+                    .await
+                    .map_err(|error| error.to_string())??;
+                }
+                applied_live = true;
+            }
+            Ok(None) | Err(_) => {
+                let dir_for_write = state_dir.clone();
+                let id_for_write = instance_id.clone();
+                let raw_for_write = raw_driver.clone();
+                let name_for_write = normalized_name.clone();
+                tokio::task::spawn_blocking(move || {
+                    apply_provider_metadata_edit_on_disk(
+                        &dir_for_write,
+                        &id_for_write,
+                        &raw_for_write,
+                        new_enabled,
+                        name_for_write.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|error| error.to_string())??;
+            }
+        }
+    } else {
+        let dir_for_write = state_dir.clone();
+        let id_for_write = instance_id.clone();
+        let raw_for_write = raw_driver.clone();
+        let name_for_write = normalized_name.clone();
+        tokio::task::spawn_blocking(move || {
+            apply_provider_metadata_edit_on_disk(
+                &dir_for_write,
+                &id_for_write,
+                &raw_for_write,
+                new_enabled,
+                name_for_write.as_deref(),
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+    }
+
+    if new_enabled.is_some() {
+        t3code_app_injection::forget_provider_status(&target_id, &instance_id);
+    }
+    if applied_live && enabling {
+        live::schedule_model_refresh(&target_id, &state_dir, &instance_id);
+    }
+    drop(reservation);
+    t3code_app_injection::notify_provider_binding_changed(&target_id);
+
+    let restart_required = workspace.t3_running && !applied_live && new_enabled.is_some();
+    let lang = crate::modules::config::get_user_config().language;
+    let message_key = if applied_live || !workspace.t3_running {
+        "common.saved"
+    } else if restart_required {
+        "t3code.quotaQuery.restartToApply"
+    } else {
+        "t3code.nativeSettings.savedForLaunch"
+    };
+    let message = crate::modules::i18n::translate(&lang, message_key, &[]);
+    let fresh_workspace = tokio::task::spawn_blocking(move || get_provider_workspace(Some(&target_id)))
+        .await
+        .map_err(|error| error.to_string())??;
+    Ok(T3CodeProviderSwitchView {
+        workspace: fresh_workspace,
+        applied_live,
+        restart_required,
+        message,
+    })
+}
+
+pub async fn set_provider_instance_enabled(
+    t3_instance_id: Option<&str>,
+    instance_id: &str,
+    expected_raw_driver: Option<&str>,
+    enabled: bool,
+) -> Result<T3CodeProviderSwitchView, String> {
+    mutate_provider_instance_metadata(
+        t3_instance_id,
+        instance_id,
+        expected_raw_driver,
+        Some(enabled),
+        None,
+    )
+    .await
+}
+
+pub async fn rename_provider_instance(
+    t3_instance_id: Option<&str>,
+    instance_id: &str,
+    expected_raw_driver: Option<&str>,
+    display_name: &str,
+) -> Result<T3CodeProviderSwitchView, String> {
+    mutate_provider_instance_metadata(
+        t3_instance_id,
+        instance_id,
+        expected_raw_driver,
+        None,
+        Some(display_name),
+    )
+    .await
+}
+
 pub async fn refresh_provider_account_quota(
     t3_instance_id: Option<&str>,
     provider_instance_id: &str,
@@ -3051,21 +3734,20 @@ pub(crate) fn list_default_tray_provider_summaries() -> Vec<T3CodeTrayProviderSu
         let config_obj = entry
             .and_then(|e| e.get("config"))
             .and_then(Value::as_object);
-        let enabled = entry
-            .and_then(|e| e.get("enabled"))
-            .and_then(Value::as_bool)
-            .or_else(|| {
-                config_obj
-                    .and_then(|c| c.get("enabled"))
-                    .and_then(Value::as_bool)
-            })
-            .unwrap_or(true);
+        let raw_t3_driver = entry
+            .and_then(|e| e.get("driver"))
+            .and_then(Value::as_str)
+            .or_else(|| extensions::t3_raw_driver_for_platform(&driver))
+            .unwrap_or(driver.as_str());
+        let enabled = resolve_entry_enabled(&instance_id, raw_t3_driver, entry);
         if !enabled {
             continue;
         }
         if is_builtin_default && persisted.get(&instance_id).is_some_and(|item| item.unlinked) {
             continue;
         }
+        let has_custom_routing =
+            entry_has_custom_routing(&instance_id, &driver, entry, &persisted);
 
         let default_display = extensions::default_display_name(&driver);
         let display_name = entry
@@ -3098,6 +3780,7 @@ pub(crate) fn list_default_tray_provider_summaries() -> Vec<T3CodeTrayProviderSu
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let antigravity_email = (driver == DRIVER_ANTIGRAVITY
+                && !has_custom_routing
                 && auth_method.is_none_or(|mode| mode == "oauth-personal"))
             .then(|| read_antigravity_binding_email(&state_dir, &instance_id))
             .flatten();
@@ -3120,6 +3803,7 @@ pub(crate) fn list_default_tray_provider_summaries() -> Vec<T3CodeTrayProviderSu
                 &driver,
                 antigravity_email.as_deref(),
                 config_obj,
+                has_custom_routing,
                 &persisted,
                 candidates,
             )
@@ -3497,5 +4181,232 @@ mod tests {
         )
         .unwrap();
         assert!(antigravity_credentials_valid(dir.path(), "antigravity"));
+    }
+
+    #[test]
+    fn effective_enabled_and_custom_routing_match_t3_semantics_without_leaking_secrets() {
+        let persisted = PersistedBindingsMap::new();
+        // Either top-level false or config.enabled=false disables the instance.
+        let top_true_cfg_false = json!({
+            "driver": "codex",
+            "enabled": true,
+            "config": { "enabled": false }
+        });
+        assert!(!resolve_entry_enabled(
+            "codex",
+            "codex",
+            top_true_cfg_false.as_object()
+        ));
+        assert!(resolve_entry_enabled(
+            "codex",
+            "codex",
+            json!({ "driver": "codex" }).as_object()
+        ));
+        assert!(!resolve_entry_enabled(
+            "pi",
+            "pi",
+            json!({ "driver": "pi" }).as_object()
+        ));
+        assert!(!resolve_entry_enabled(
+            "opencode",
+            "opencode",
+            json!({ "driver": "opencode" }).as_object()
+        ));
+        assert!(resolve_entry_enabled(
+            "opencode-custom",
+            "opencode",
+            json!({ "driver": "opencode" }).as_object()
+        ));
+
+        let custom_codex = json!({
+            "driver": "codex",
+            "displayName": "Gateway Codex",
+            "enabled": true,
+            "config": {
+                "launchArgs": "-c \"model_provider=\\\"gateway\\\"\" -c \"model_providers.gateway.base_url=\\\"http://user:secret@127.0.0.1:3425/v1?token=abc\\\"\""
+            }
+        });
+        assert!(entry_has_custom_routing(
+            "gateway-codex",
+            DRIVER_CODEX,
+            custom_codex.as_object(),
+            &persisted
+        ));
+        assert_eq!(
+            extract_sanitized_endpoint_summary(custom_codex.as_object(), false).as_deref(),
+            Some("http://127.0.0.1:3425")
+        );
+
+        let custom_claude = json!({
+            "driver": "claudeAgent",
+            "displayName": "Gateway Claude",
+            "enabled": false,
+            "environment": [
+                { "name": "ANTHROPIC_BASE_URL", "value": "https://gateway.example.test:8443/api?key=leak", "sensitive": false },
+                { "name": "ANTHROPIC_AUTH_TOKEN", "value": "sk-live-do-not-expose", "sensitive": false }
+            ],
+            "config": { "customModels": ["claude-sonnet-4-5"] }
+        });
+        assert!(entry_has_custom_routing(
+            "gateway-claude",
+            DRIVER_CLAUDE,
+            custom_claude.as_object(),
+            &persisted
+        ));
+        let summary = extract_sanitized_endpoint_summary(custom_claude.as_object(), false).unwrap();
+        assert_eq!(summary, "https://gateway.example.test:8443");
+        assert!(!summary.contains("leak") && !summary.contains("sk-live"));
+
+        let vertex_acp = json!({
+            "driver": "acpRegistry",
+            "displayName": "Vertex ACP",
+            "enabled": true,
+            "environment": [{ "name": "GOOGLE_CLOUD_PROJECT", "value": "demo-proj" }],
+            "config": {
+                "commandPath": "C:\\Program Files\\nodejs\\node.exe",
+                "commandArgs": ["C:\\scripts\\vertex-wrapper.mjs", "agy.exe", "acp"]
+            }
+        });
+        assert_eq!(
+            extract_sanitized_endpoint_summary(vertex_acp.as_object(), false).as_deref(),
+            Some("vertex-wrapper.mjs")
+        );
+    }
+
+    #[test]
+    fn metadata_edits_preserve_custom_fields_and_clean_only_project_true_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let initial = json!({
+            "providerInstances": {
+                "gateway-claude": {
+                    "driver": "claudeAgent",
+                    "displayName": "Gateway Claude",
+                    "enabled": true,
+                    "environment": [
+                        { "name": "ANTHROPIC_BASE_URL", "value": "http://127.0.0.1:3425", "sensitive": false },
+                        { "name": "ANTHROPIC_AUTH_TOKEN", "value": "sk-secret", "sensitive": true, "secret": true }
+                    ],
+                    "config": {
+                        "enabled": false,
+                        "customModels": ["claude-sonnet-4-5"],
+                        "launchArgs": "--settings '{}'"
+                    }
+                }
+            },
+            "projectSettingsOverrides": {
+                "proj-a": {
+                    "defaultModel": "claude-sonnet-4-5",
+                    "providerInstances": {
+                        "gateway-claude": { "enabled": true, "customModels": ["proj-model"] },
+                        "other": { "enabled": true }
+                    }
+                },
+                "proj-b": {
+                    "providerInstances": {
+                        "gateway-claude": { "enabled": false }
+                    }
+                }
+            }
+        });
+        write_t3_settings_json(state, &initial).unwrap();
+
+        // Disabling cleans legacy config.enabled, clears only project enabled:true, and preserves secrets & customModels.
+        apply_provider_metadata_edit_on_disk(
+            state,
+            "gateway-claude",
+            "claudeAgent",
+            Some(false),
+            None,
+        )
+        .unwrap();
+        let after_disable = read_t3_settings_json(state).unwrap();
+        let entry = &after_disable["providerInstances"]["gateway-claude"];
+        assert_eq!(entry["enabled"], false);
+        assert!(entry["config"].get("enabled").is_none());
+        assert_eq!(entry["config"]["customModels"], json!(["claude-sonnet-4-5"]));
+        assert_eq!(entry["config"]["launchArgs"], "--settings '{}'");
+        assert_eq!(entry["environment"][1]["value"], "sk-secret");
+        assert!(after_disable["projectSettingsOverrides"]["proj-a"]["providerInstances"]
+            ["gateway-claude"]
+            .get("enabled")
+            .is_none());
+        assert_eq!(
+            after_disable["projectSettingsOverrides"]["proj-a"]["providerInstances"]
+                ["gateway-claude"]["customModels"],
+            json!(["proj-model"])
+        );
+        assert_eq!(
+            after_disable["projectSettingsOverrides"]["proj-a"]["defaultModel"],
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(
+            after_disable["projectSettingsOverrides"]["proj-b"]["providerInstances"]
+                ["gateway-claude"]["enabled"],
+            false
+        );
+        assert!(load_persisted_bindings(state).get("gateway-claude").is_none());
+
+        // Renaming preserves enabled state, config, and environment without adding generation env.
+        apply_provider_metadata_edit_on_disk(
+            state,
+            "gateway-claude",
+            "claudeAgent",
+            None,
+            Some("Claude Local Proxy"),
+        )
+        .unwrap();
+        let after_rename = read_t3_settings_json(state).unwrap();
+        let renamed = &after_rename["providerInstances"]["gateway-claude"];
+        assert_eq!(renamed["displayName"], "Claude Local Proxy");
+        assert_eq!(renamed["enabled"], false);
+        assert_eq!(renamed["environment"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cache_parser_accepts_matching_driver_or_legacy_driverless_snapshot_and_rejects_mismatch() {
+        let with_driver = json!({
+            "driver": "pi",
+            "instanceId": "pi",
+            "status": "ready",
+            "installed": true,
+            "models": [{ "slug": "m1" }, { "slug": "m2" }]
+        });
+        let parsed = parse_provider_cache_value(&with_driver, "pi", "pi", None, false, "cache").unwrap();
+        assert_eq!(parsed.model_count, 2);
+        assert_eq!(parsed.availability.as_deref(), Some("available"));
+
+        assert!(parse_provider_cache_value(&with_driver, "pi", "opencode", None, false, "cache").is_none());
+
+        let legacy_driverless = json!({
+            "displayName": "OpenCode",
+            "status": "ready",
+            "models": [{ "slug": "a" }]
+        });
+        let parsed_legacy = parse_provider_cache_value(
+            &legacy_driverless,
+            "opencode",
+            "opencode",
+            None,
+            false,
+            "cache",
+        )
+        .unwrap();
+        assert_eq!(parsed_legacy.model_count, 1);
+
+        let mismatched_id = json!({
+            "instanceId": "other-id",
+            "status": "ready",
+            "models": [{ "slug": "a" }]
+        });
+        assert!(parse_provider_cache_value(
+            &mismatched_id,
+            "opencode",
+            "opencode",
+            None,
+            false,
+            "cache",
+        )
+        .is_none());
     }
 }

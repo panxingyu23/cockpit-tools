@@ -206,11 +206,19 @@ pub(crate) struct T3CodePendingDefaultView {
 pub struct T3CodeProviderInstanceView {
     pub instance_id: String,
     pub driver: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_driver: Option<String>,
     pub display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accent_color: Option<String>,
     pub enabled: bool,
     pub is_builtin_default: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub present_in_settings: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_custom_routing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
