@@ -4,6 +4,7 @@ import { Children, isValidElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { loadHookModule } from '../../../tests/helpers/reactHookHarness';
 import * as providerQuota from '../../utils/codexProviderPoolQuota';
+import { maskSensitiveValue } from '../../utils/privacy';
 import type {
   T3CodeProviderInstanceView,
   T3CodeProviderRuntimeView,
@@ -807,4 +808,35 @@ test('overview renders CLI/ACP own-login instances, protects custom-routed gatew
   assert.ok(findControl(view, (c) => c['aria-label'] === 't3code.providerWorkspace.renameInstance · Pi'));
   assert.equal(findControl(view, (c) => c['aria-label'] === 't3code.overview.removeAccount · Pi'), undefined);
   assert.ok(findControl(view, (c) => c['aria-label'] === 't3code.overview.removeAccount · DeepSeek Harness'));
+});
+
+test('overview hides email addresses used as provider names in privacy mode', () => {
+  const overview = loadOverview();
+  const defaults = {
+    enabled: true, isBuiltinDefault: false, presentInSettings: true, boundIsApiService: false, windows: [],
+  };
+  const instances: T3CodeProviderInstanceView[] = [
+    { ...defaults, instanceId: 'codex-work', driver: 'codex', displayName: 'work@example.test', boundAccountId: 'missing-account' },
+    { ...defaults, instanceId: 'claude-route', driver: 'claudeAgent', displayName: 'route@example.test' },
+    { ...defaults, instanceId: 'pi-lab', driver: 'pi', displayName: 'cli@example.test' },
+    { ...defaults, instanceId: 'pi-build', driver: 'pi', displayName: 'Build assistant' },
+  ];
+  const render = (privacyModeEnabled: boolean) => renderToStaticMarkup(overview.render(() => overview.exports.T3codeOverviewSection({
+    workspace: { providerInstances: instances },
+    providers: instances.map((instance) => ({ instance, status: { tone: 'muted', text: 'Ready' } })),
+    gatewayName: 'Gateway',
+    privacyModeEnabled,
+    maskAccountText: (value: string) => maskSensitiveValue(value, privacyModeEnabled),
+    renderPlanBadge: () => null,
+    onRename: () => {},
+  })));
+
+  const visible = render(false);
+  const masked = render(true);
+  for (const email of ['work@example.test', 'route@example.test', 'cli@example.test']) {
+    assert.ok(visible.includes(email));
+    assert.ok(!masked.includes(email), `${email} is visible while privacy mode is enabled`);
+    assert.ok(masked.includes(maskSensitiveValue(email, true)));
+  }
+  assert.ok(masked.includes('Build assistant'));
 });

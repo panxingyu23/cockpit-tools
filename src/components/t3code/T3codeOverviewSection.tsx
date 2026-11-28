@@ -49,6 +49,10 @@ interface T3codeOverviewSectionProps {
   onStartOrRestart: () => void;
 }
 
+function formatProviderName(name: string, maskAccountText: T3codeOverviewSectionProps['maskAccountText']): string {
+  return /[^\s@]+@[^\s@]+\.[^\s@]+/.test(name) ? maskAccountText(name) : name;
+}
+
 export function T3codeOverviewSection({
   workspace, instanceOptions, targetId, onSelectTarget,
   providers, t3Running, injectionConnected, loading, busyInstanceId,
@@ -88,14 +92,14 @@ export function T3codeOverviewSection({
           ? gatewayName
           : hasBoundIdentity
             ? maskAccountText(displayName || email || instance.displayName)
-            : instance.displayName;
+            : formatProviderName(instance.displayName, maskAccountText);
         const rawInstanceName = instance.displayName?.trim() || '';
         const customInstanceLabel = hasBoundIdentity &&
           rawInstanceName &&
           rawInstanceName.toLowerCase() !== spec.label.toLowerCase() &&
           rawInstanceName.toLowerCase() !== (displayName || '').toLowerCase() &&
           rawInstanceName.toLowerCase() !== email.toLowerCase()
-          ? rawInstanceName
+          ? formatProviderName(rawInstanceName, maskAccountText)
           : '';
         const emailSecondary = !instance.boundIsApiService && displayName && email && email.toLowerCase() !== displayName.toLowerCase()
           ? maskAccountText(email)
@@ -142,7 +146,7 @@ export function T3codeOverviewSection({
       .map((row) => {
         const { instance } = row;
         const meta = getCliDriverMeta(instance.driver, instance.rawDriver);
-        const primary = instance.displayName || meta.label;
+        const primary = formatProviderName(instance.displayName || meta.label, maskAccountText);
         const secondary = instance.endpointSummary || '';
         return {
           ...row,
@@ -158,7 +162,7 @@ export function T3codeOverviewSection({
         .some((value) => value?.toLowerCase().includes(query)));
     if (query && !visible.length && !cliGroupLabel.toLowerCase().includes(query)) return null;
     return { label: cliGroupLabel, count: allCliRows.length, rows: visible };
-  }, [providers, search, t]);
+  }, [maskAccountText, providers, search, t]);
 
   const privacyLabel = t(privacyModeEnabled ? 'privacy.showSensitive' : 'privacy.hideSensitive');
   const refreshLabel = t('common.shared.refreshAll');
