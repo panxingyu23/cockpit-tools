@@ -183,7 +183,7 @@ jobs:
             icon: "🪟"
             platform: windows-latest
             target: x86_64-pc-windows-msvc
-            executable: target/x86_64-pc-windows-msvc/ci/cockpit-tools.exe
+            executable: target/x86_64-pc-windows-msvc/release/cockpit-tools.exe
           - label: Windows ARM64
             cache_target: "windows-aarch64"
             icon: "🪟"
@@ -217,7 +217,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: build-inputs
-          path: .
+          path: dist
 
       - name: "🧪 Test account configuration preservation"
         if: matrix.platform == 'ubuntu-22.04'
@@ -242,7 +242,33 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         run: node scripts/check_codex_protocol_parity.cjs
 
+      - name: Set up Node.js for Windows packaging
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Build Windows x64 NSIS installer
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: bash
+        run: |
+          npm ci --prefer-offline --no-audit --no-fund
+          npx --no-install tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis \
+            --config src-tauri/tauri.prebuilt-frontend.conf.json \
+            --config '{"bundle":{"createUpdaterArtifacts":false}}' -- --locked
+
+      - name: Upload Windows x64 installer
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        uses: actions/upload-artifact@v6
+        with:
+          name: cockpit-tools-windows-x64-installer
+          path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe
+          if-no-files-found: error
+          compression-level: 0
+
       - name: "🧱 Compile and link application"
+        if: matrix.target != 'x86_64-pc-windows-msvc'
         run: |
           echo "::group::Cargo build (${{ matrix.target }})"
           cargo build --locked --profile ci -p cockpit-tools --bin cockpit-tools --target ${{ matrix.target }}
