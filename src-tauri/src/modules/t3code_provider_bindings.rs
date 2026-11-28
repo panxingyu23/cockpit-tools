@@ -2132,6 +2132,27 @@ async fn bind_provider_account(
         .map_err(|error| error.to_string())?
 }
 
+fn validate_account_target(
+    instance_id: &str,
+    driver: &str,
+    entry: &Map<String, Value>,
+) -> Result<(), String> {
+    let raw_driver = extensions::t3_raw_driver_for_platform(driver)
+        .ok_or_else(|| live::message("switchTargetChanged"))?;
+    if entry.get("driver").and_then(Value::as_str) != Some(raw_driver) {
+        return Err(live::message("switchTargetChanged"));
+    }
+    if raw_driver == extensions::PLATFORM_ACP_REGISTRY
+        && extensions::has_acp_launch_config(Some(entry))
+        && extensions::infer_platform_from_t3_entry(
+            instance_id, raw_driver, Some(entry), &PersistedBindingsMap::new(),
+        ).as_deref() != Some(driver)
+    {
+        return Err(live::message("switchTargetChanged"));
+    }
+    Ok(())
+}
+
 async fn prepare_provider_binding_entry(
     state_dir: &Path,
     instance_id: &str,
@@ -2153,12 +2174,8 @@ async fn prepare_provider_binding_entry(
         }).await.map_err(|error| error.to_string())?;
     }
     let entry = entry.as_object_mut().ok_or_else(|| live::message("switchTargetChanged"))?;
-    let raw_driver = extensions::t3_raw_driver_for_platform(driver)
-        .ok_or_else(|| live::message("switchTargetChanged"))?;
-    if instance_id.is_empty() || account_id.is_empty()
-        || instance_id.contains(['/', '\\']) || matches!(instance_id, "." | "..")
-        || entry.get("driver").and_then(Value::as_str) != Some(raw_driver)
-    {
+    validate_account_target(instance_id, driver, entry)?;
+    if !extensions::is_valid_t3_instance_id(instance_id) || account_id.is_empty() {
         return Err(live::message("switchTargetChanged"));
     }
     if entry.get("config").is_some_and(|config| !config.is_object()) {
@@ -2166,11 +2183,6 @@ async fn prepare_provider_binding_entry(
     }
     let (routing, binding) = if extensions::is_extended_platform(driver) {
         if let Some(qoder) = extensions::QoderProvider::from_platform(driver) {
-            if extensions::infer_platform_from_t3_entry(
-                instance_id, raw_driver, Some(entry), &PersistedBindingsMap::new(),
-            ).is_some_and(|configured| configured != driver) {
-                return Err(live::message("switchTargetChanged"));
-            }
             qoder.prepare(account_id).await?;
         }
         let (dir, instance, platform, account) =
@@ -3208,12 +3220,8 @@ pub async fn upsert_provider_instance(
 ) -> Result<T3CodeProviderWorkspaceView, String> {
     let instance_id = instance_id.trim();
     let driver = driver.trim();
-    if instance_id.is_empty()
-        || !instance_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-    {
-        return Err("Provider 实例 ID 仅允许字母、数字、下划线和连字符".to_string());
+    if !extensions::is_valid_t3_instance_id(instance_id) {
+        return Err(live::message("switchTargetChanged"));
     }
     let Some(raw_t3_driver) = extensions::t3_raw_driver_for_platform(driver) else {
         return Err(format!("不支持的 Provider 驱动: {}", driver));
@@ -3230,19 +3238,7 @@ pub async fn upsert_provider_instance(
         .cloned()
         .unwrap_or_else(|| json!({ "driver": raw_t3_driver, "config": {} }));
     let object = entry.as_object_mut().ok_or_else(|| live::message("switchTargetChanged"))?;
-    if let Some(existing_driver) = object.get("driver").and_then(Value::as_str)
-        .and_then(|raw| extensions::infer_platform_from_t3_entry(
-            instance_id, raw, Some(object), &PersistedBindingsMap::new(),
-        ))
-    {
-        if existing_driver != driver && (
-            extensions::QoderProvider::from_platform(driver).is_some()
-                || extensions::QoderProvider::from_platform(&existing_driver).is_some()
-        ) {
-            return Err(live::message("switchTargetChanged"));
-        }
-    }
-    object.insert("driver".into(), json!(raw_t3_driver));
+    validate_account_target(instance_id, driver, object)?;
     set_provider_entry_enabled(object, enabled);
     if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
         object.insert("displayName".into(), json!(name));
@@ -4183,6 +4179,16 @@ mod tests {
         )
         .unwrap();
         assert!(antigravity_credentials_valid(dir.path(), "antigravity"));
+    }
+
+    #[test]
+    fn account_target_preserves_slots_occupied_by_a_different_driver_or_acp_launcher() {
+        let cli = json!({"driver": "pi"});
+        assert!(validate_account_target("codex", DRIVER_CODEX, cli.as_object().unwrap()).is_err());
+        let acp = json!({"driver": "acpRegistry", "config": {"source": "local", "commandPath": "fixture"}});
+        assert!(validate_account_target("codebuddy", extensions::PLATFORM_CODEBUDDY, acp.as_object().unwrap()).is_err());
+        let new = json!({"driver": "acpRegistry", "config": {}});
+        assert!(validate_account_target("codebuddy", extensions::PLATFORM_CODEBUDDY, new.as_object().unwrap()).is_ok());
     }
 
     #[tokio::test]

@@ -349,7 +349,7 @@ export function T3codeOverviewSection({
                         {onToggleEnabled && (
                           <button type="button" className="btn btn-secondary btn-sm t3code-overview-action t3code-overview-toggle"
                             disabled={busy} aria-busy={pending}
-                            aria-label={`${t('t3code.providerWorkspace.toggleEnabled')} · ${primary}`}
+                            aria-label={`${toggleLabel} · ${primary}`}
                             onClick={() => onToggleEnabled(instance)}>
                             {toggleLabel}
                           </button>
@@ -410,7 +410,7 @@ export function T3codeOverviewSection({
                       {secondary && <span className="t3code-overview-account-email" title={secondary}>{secondary}</span>}
                     </div>
                     <div className="t3code-quota-empty is-compact">
-                      <span>{t('t3code.providerWorkspace.cliOwnLogin')}</span>
+                      <span>{t('t3code.providerWorkspace.cliManagedQuota')}</span>
                     </div>
                     <div className="t3code-overview-runtime">
                       <span className={`t3code-overview-entry-status t3code-status-pill is-${status.tone}`} title={status.title || status.text}>
@@ -431,7 +431,7 @@ export function T3codeOverviewSection({
                       {onToggleEnabled && (
                         <button type="button" className="btn btn-secondary btn-sm t3code-overview-action t3code-overview-toggle"
                           disabled={busy} aria-busy={pending}
-                          aria-label={`${t('t3code.providerWorkspace.toggleEnabled')} · ${primary}`}
+                          aria-label={`${toggleLabel} · ${primary}`}
                           onClick={() => onToggleEnabled(instance)}>
                           {toggleLabel}
                         </button>

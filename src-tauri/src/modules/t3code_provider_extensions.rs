@@ -192,6 +192,14 @@ fn extract_cockpit_platform_from_path(raw: &str) -> Option<&'static str> {
     None
 }
 
+pub(super) fn has_acp_launch_config(entry: Option<&Map<String, Value>>) -> bool {
+    entry.and_then(|value| value.get("config")).is_some_and(|config| {
+        ["commandPath", "agentId"].iter().any(|key| {
+            config.get(*key).and_then(Value::as_str).is_some_and(|value| !value.trim().is_empty())
+        }) || config["commandArgs"].as_array().is_some_and(|args| !args.is_empty())
+    })
+}
+
 pub fn infer_platform_from_t3_entry(
     instance_id: &str,
     raw_driver: &str,
@@ -202,7 +210,7 @@ pub fn infer_platform_from_t3_entry(
         return Some(raw_driver.to_string());
     }
 
-    if let Some(saved) = persisted.get(instance_id) {
+    if let Some(saved) = persisted.get(instance_id).filter(|_| !has_acp_launch_config(entry)) {
         if is_extended_platform(&saved.driver)
             && QoderProvider::from_platform(&saved.driver).is_none()
             && t3_raw_driver_for_platform(&saved.driver) == Some(raw_driver)
@@ -1748,7 +1756,12 @@ mod tests {
 
     #[test]
     fn workspace_driver_enumeration_keeps_account_whitelist_strict_while_exposing_cli_and_acp() {
-        let persisted = PersistedBindingsMap::new();
+        let mut persisted = PersistedBindingsMap::new();
+        persisted.insert("custom-acp".into(), PersistedProviderBinding {
+            driver: PLATFORM_CODEBUDDY.into(),
+            account_id: "previous".into(),
+            ..Default::default()
+        });
         let custom_acp = json!({
             "driver": "acpRegistry",
             "displayName": "Custom ACP",

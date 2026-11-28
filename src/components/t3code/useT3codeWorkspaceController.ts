@@ -326,7 +326,10 @@ export function useT3codeWorkspaceController() {
       const hasAccounts = activeWorkspace?.providerInstances.some(
         (row) => row.driver === driver && (row.boundAccountId || row.boundAccountEmail || !row.isBuiltinDefault),
       );
-      const useDefault = !hasAccounts && !target?.boundAccountId && !target?.boundAccountEmail && !target?.hasCustomRouting;
+      const occupiedByOtherDriver = activeWorkspace?.providerInstances.some(
+        (row) => row.instanceId === driver && row.driver !== driver,
+      );
+      const useDefault = !occupiedByOtherDriver && !hasAccounts && !target?.boundAccountId && !target?.boundAccountEmail && !target?.hasCustomRouting;
       const instanceId = useDefault ? driver : makeProviderSlug(driver);
       const account = getAccountsForDriver(activeWorkspace, driver).find((row) => row.id === accountId);
       setBusyInstanceId(instanceId);

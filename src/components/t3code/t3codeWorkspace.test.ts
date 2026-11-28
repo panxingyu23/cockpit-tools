@@ -803,7 +803,7 @@ test('overview renders CLI/ACP own-login instances, protects custom-routed gatew
   assert.equal(findControl(view, (c) => Boolean(c['aria-label']?.includes('bindAccountAction · Gateway · Codex'))), undefined);
 
   // Built-in CLI default (Pi) has toggle & rename, but NOT remove; custom ACP (DeepSeek Harness) has remove.
-  assert.ok(findControl(view, (c) => c['aria-label'] === 't3code.providerWorkspace.toggleEnabled · Pi'));
+  assert.ok(findControl(view, (c) => c['aria-label'] === 'common.disable · Pi'));
   assert.ok(findControl(view, (c) => c['aria-label'] === 't3code.providerWorkspace.renameInstance · Pi'));
   assert.equal(findControl(view, (c) => c['aria-label'] === 't3code.overview.removeAccount · Pi'), undefined);
   assert.ok(findControl(view, (c) => c['aria-label'] === 't3code.overview.removeAccount · DeepSeek Harness'));
