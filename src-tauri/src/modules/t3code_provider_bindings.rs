@@ -1578,7 +1578,7 @@ pub fn get_provider_workspace(
                 .get(&instance_id)
                 .is_some_and(|item| item.unlinked);
         let present_in_settings = raw_entry_present && !unlinked_builtin;
-        let (bound, observed_email) = if unlinked_builtin {
+        let (bound, observed_email) = if unlinked_builtin || has_custom_routing {
             (None, None)
         } else if extensions::is_extended_platform(&driver) {
             let candidates = extra_accounts
@@ -3761,6 +3761,9 @@ pub(crate) fn list_default_tray_provider_summaries() -> Vec<T3CodeTrayProviderSu
             })
             .to_string();
 
+        if has_custom_routing {
+            continue;
+        }
         let (bound, observed_email) = if extensions::is_extended_platform(&driver) {
             let map = extra_accounts.get_or_insert_with(extensions::build_all_extra_bindable_accounts);
             let candidates = map.get(&driver).map(Vec::as_slice).unwrap_or(&[]);
@@ -4180,6 +4183,26 @@ mod tests {
         )
         .unwrap();
         assert!(antigravity_credentials_valid(dir.path(), "antigravity"));
+    }
+
+    #[tokio::test]
+    async fn changed_route_rejects_rebinding_a_previously_managed_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let binding = PersistedProviderBinding {
+            driver: DRIVER_CODEX.into(),
+            account_id: "previous".into(),
+            ..Default::default()
+        };
+        save_persisted_bindings(state, &[("work".into(), binding)].into()).unwrap();
+        let mut entry = json!({"driver": "codex", "config": {"baseUrl": "https://fixture.invalid"}});
+        let original = entry.clone();
+        let result = prepare_provider_binding_entry(
+            state, "work", DRIVER_CODEX, "replacement", &mut entry, false,
+        ).await;
+        assert_eq!(result.unwrap_err(), live::message("switchControlRejected"));
+        assert_eq!(entry, original);
+        assert_eq!(load_persisted_bindings(state)["work"].account_id, "previous");
     }
 
     #[test]

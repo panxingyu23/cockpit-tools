@@ -454,6 +454,11 @@ impl ProviderControl {
         );
         let (previous, snapshot) = tokio::task::spawn_blocking(move || {
             let settings = read_t3_settings_json(&dir)?;
+            if super::entry_has_custom_routing(
+                &driver, settings["providerInstances"][&id].as_object(),
+            ) {
+                return Err(message("switchControlRejected"));
+            }
             let previous = settings["providerInstances"]
                 .get(&id)
                 .cloned()
@@ -470,6 +475,12 @@ impl ProviderControl {
         .map_err(|error| error.to_string())??;
 
         self.prepare_switch(state_dir, provider).await?;
+        let current = read_t3_settings_json(state_dir)?;
+        if super::provider_entry_revision(
+            state_dir, &provider.instance_id, current["providerInstances"].get(&provider.instance_id),
+        ) != provider.entry_revision {
+            return Err(message("switchTargetChanged"));
+        }
         let pending_binding = PendingBinding::keep_visible(state_dir, vec![provider.clone()])?;
         let mut reload_attempted = false;
         let apply = async {
