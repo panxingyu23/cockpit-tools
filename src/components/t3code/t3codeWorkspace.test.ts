@@ -578,3 +578,233 @@ test('account label masking and quota progress rendering follow shared semantics
   assert.match(markup, /8%/);
   assert.match(markup, /is-critical/);
 });
+
+test('rename modal dispatches onRename once on Enter submit and never calls onRemove', async () => {
+  const picker = loadAccountPicker();
+  const target: T3CodeProviderInstanceView = {
+    instanceId: 'dsh',
+    driver: 'acpRegistry',
+    rawDriver: 'acpRegistry',
+    displayName: 'DeepSeek Harness',
+    enabled: true,
+    isBuiltinDefault: false,
+    presentInSettings: true,
+    boundIsApiService: false,
+    windows: [],
+  };
+  const renames: Array<[string, string]> = [];
+  let removes = 0;
+  let closed = 0;
+
+  const view = picker.render(() => picker.exports.T3codeModals({
+    modal: { kind: 'rename', instance: target },
+    workspace: { providerInstances: [target] },
+    gatewayName: '',
+    maskAccountText: (value: string) => value,
+    renderPlanBadge: () => null,
+    onClose: () => { closed += 1; },
+    onAdd: async () => {},
+    onSwitch: async () => {},
+    onRename: async (inst: T3CodeProviderInstanceView, name: string) => {
+      renames.push([inst.instanceId, name]);
+    },
+    onRemove: async () => { removes += 1; },
+  }));
+
+  const html = renderToStaticMarkup(view);
+  assert.match(html, /t3code\.providerWorkspace\.renameInstance · ACP \/ CLI/);
+
+  const input = findControl(view, (control) => control.type === 'text');
+  assert.ok(input?.onChange);
+  input.onChange({ target: { value: '  DeepSeek ACP Pro  ' } });
+
+  const form = findControl(picker.flush(), (control) => Boolean(control.onSubmit));
+  assert.ok(form?.onSubmit);
+  form.onSubmit({ preventDefault() {} });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(target.instanceId, 'dsh');
+  assert.deepEqual(renames, [['dsh', 'DeepSeek ACP Pro']]);
+  assert.equal(removes, 0);
+  assert.equal(closed, 1);
+});
+
+test('overview renders CLI/ACP own-login instances, protects custom-routed gateways from account switch, and distinguishes live vs cached status', () => {
+  const { resolveProviderRowStatus } = presentationMod.exports;
+  const overview = loadOverview();
+
+  const boundAg: T3CodeProviderInstanceView = {
+    instanceId: 'antigravity_2',
+    driver: 'antigravity',
+    rawDriver: 'antigravity',
+    displayName: 'AGY · Custom Title',
+    enabled: true,
+    isBuiltinDefault: false,
+    presentInSettings: true,
+    boundAccountId: 'ag-1',
+    boundAccountEmail: 'dev@example.test',
+    boundAccountPlan: 'PRO',
+    boundIsApiService: false,
+    windows: [],
+  };
+  const customGatewayCodex: T3CodeProviderInstanceView = {
+    instanceId: 'gateway-codex',
+    driver: 'codex',
+    rawDriver: 'codex',
+    displayName: 'Gateway · Codex',
+    enabled: true,
+    isBuiltinDefault: false,
+    presentInSettings: true,
+    hasCustomRouting: true,
+    endpointSummary: 'http://127.0.0.1:3425',
+    boundIsApiService: false,
+    windows: [],
+  };
+  const disabledGatewayClaude: T3CodeProviderInstanceView = {
+    instanceId: 'gateway-claude',
+    driver: 'claudeAgent',
+    rawDriver: 'claudeAgent',
+    displayName: 'Gateway · Claude',
+    enabled: false,
+    isBuiltinDefault: false,
+    presentInSettings: true,
+    hasCustomRouting: true,
+    endpointSummary: 'http://127.0.0.1:3425',
+    boundIsApiService: false,
+    windows: [],
+  };
+  const builtinPi: T3CodeProviderInstanceView = {
+    instanceId: 'pi',
+    driver: 'pi',
+    rawDriver: 'pi',
+    displayName: 'Pi',
+    enabled: true,
+    isBuiltinDefault: true,
+    presentInSettings: true,
+    boundIsApiService: false,
+    windows: [],
+  };
+  const liveOpencode: T3CodeProviderInstanceView = {
+    instanceId: 'opencode-alt',
+    driver: 'opencode',
+    rawDriver: 'opencode',
+    displayName: 'OpenCode · Alt',
+    enabled: true,
+    isBuiltinDefault: false,
+    presentInSettings: true,
+    endpointSummary: 'opencode.exe',
+    boundIsApiService: false,
+    windows: [],
+  };
+  const customAcp: T3CodeProviderInstanceView = {
+    instanceId: 'dsh',
+    driver: 'acpRegistry',
+    rawDriver: 'acpRegistry',
+    displayName: 'DeepSeek Harness',
+    enabled: true,
+    isBuiltinDefault: false,
+    presentInSettings: true,
+    endpointSummary: 'dsh.exe',
+    boundIsApiService: false,
+    windows: [],
+  };
+
+  // Disabled instance with stale cached models must report disabled, never ready.
+  const staleClaudeRuntime: T3CodeProviderRuntimeView = {
+    instanceId: 'gateway-claude',
+    source: 'cache',
+    status: 'ready',
+    availability: 'available',
+    modelCount: 135,
+    matchesGateway: false,
+    checkedAt: '2026-11-28T00:00:00Z',
+  };
+  const disabledStatus = resolveProviderRowStatus(disabledGatewayClaude, staleClaudeRuntime, false, mockT);
+  assert.equal(disabledStatus.tone, 'muted');
+  assert.equal(disabledStatus.text, 'common.disabled');
+
+  // Cached unbound CLI instance uses muted modelsReady (never verifiedReady), whereas live uses ready.
+  const cachedPiStatus = resolveProviderRowStatus(
+    builtinPi,
+    {
+      instanceId: 'pi',
+      source: 'cache',
+      status: 'ready',
+      availability: 'available',
+      modelCount: 173,
+      matchesGateway: false,
+      checkedAt: '2026-11-28T01:00:00Z',
+    },
+    false,
+    mockT,
+  );
+  assert.equal(cachedPiStatus.tone, 'muted');
+  assert.equal(cachedPiStatus.text, 't3code.providerWorkspace.modelsReady:173');
+
+  const liveOpencodeStatus = resolveProviderRowStatus(
+    liveOpencode,
+    {
+      instanceId: 'opencode-alt',
+      source: 'live',
+      status: 'ready',
+      availability: 'available',
+      modelCount: 89,
+      matchesGateway: false,
+    },
+    true,
+    mockT,
+  );
+  assert.equal(liveOpencodeStatus.tone, 'ready');
+  assert.equal(liveOpencodeStatus.text, 't3code.providerWorkspace.modelsReady:89');
+
+  const allInstances = [boundAg, customGatewayCodex, disabledGatewayClaude, builtinPi, liveOpencode, customAcp];
+  const switched: string[] = [];
+  const toggled: string[] = [];
+  const renamed: string[] = [];
+  const view = overview.render(() => overview.exports.T3codeOverviewSection({
+    workspace: {
+      providerInstances: allInstances,
+      antigravityAccounts: [
+        { id: 'ag-1', email: 'dev@example.test', displayName: 'Dev User' },
+        { id: 'ag-2', email: 'spare@example.test', displayName: 'Spare User' },
+      ],
+      codexAccounts: [{ id: 'codex-1', email: 'codex@example.test', displayName: 'Codex User' }],
+    },
+    providers: allInstances.map((instance) => ({
+      instance,
+      status: instance.instanceId === 'gateway-claude'
+        ? disabledStatus
+        : instance.instanceId === 'pi'
+          ? cachedPiStatus
+          : liveOpencodeStatus,
+    })),
+    gatewayName: 'Gateway',
+    maskAccountText: (value: string) => value,
+    renderPlanBadge: (_d: string, _id: string, plan: string) => plan,
+    onAdd: () => {},
+    onSetDefault: () => {},
+    onSwitch: (inst: T3CodeProviderInstanceView) => switched.push(inst.instanceId),
+    onToggleEnabled: (inst: T3CodeProviderInstanceView) => toggled.push(inst.instanceId),
+    onRename: (inst: T3CodeProviderInstanceView) => renamed.push(inst.instanceId),
+    onRemove: () => {},
+  }));
+
+  const markup = renderToStaticMarkup(view);
+  // Shows custom instance displayName alongside bound account identity
+  assert.match(markup, /AGY · Custom Title · dev@example\.test/);
+  // Shows sanitized endpoint summaries and CLI/ACP section
+  assert.match(markup, /http:\/\/127\.0\.0\.1:3425/);
+  assert.match(markup, /t3code\.providerWorkspace\.cliPlatformsGroup/);
+  assert.match(markup, />Pi<.*>OpenCode · Alt<.*>DeepSeek Harness</);
+
+  // Bound Antigravity row exposes switchAccount, while custom-routed Gateway Codex does NOT!
+  assert.ok(findControl(view, (c) => c['aria-label'] === 't3code.providerWorkspace.switchAccount · Dev User'));
+  assert.equal(findControl(view, (c) => Boolean(c['aria-label']?.includes('switchAccount · Gateway · Codex'))), undefined);
+  assert.equal(findControl(view, (c) => Boolean(c['aria-label']?.includes('bindAccountAction · Gateway · Codex'))), undefined);
+
+  // Built-in CLI default (Pi) has toggle & rename, but NOT remove; custom ACP (DeepSeek Harness) has remove.
+  assert.ok(findControl(view, (c) => c['aria-label'] === 't3code.providerWorkspace.toggleEnabled · Pi'));
+  assert.ok(findControl(view, (c) => c['aria-label'] === 't3code.providerWorkspace.renameInstance · Pi'));
+  assert.equal(findControl(view, (c) => c['aria-label'] === 't3code.overview.removeAccount · Pi'), undefined);
+  assert.ok(findControl(view, (c) => c['aria-label'] === 't3code.overview.removeAccount · DeepSeek Harness'));
+});

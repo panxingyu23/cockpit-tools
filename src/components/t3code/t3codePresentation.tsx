@@ -8,6 +8,7 @@ import { getClaudePlanBadge, getClaudePlanBadgeClass, type ClaudeAccount } from 
 import type { CodexAccount } from '../../types/codex';
 import { resolveQoderPlanBadgeClass } from '../../types/qoder';
 import type {
+  T3CodeAccountDriverKind,
   T3CodeAntigravityQuotaGroup,
   T3CodeBindableAccountView,
   T3CodeDriverKind,
@@ -20,7 +21,7 @@ import {
   formatCodexProviderQuota,
   type CodexProviderQuotaDisplay,
 } from '../../utils/codexProviderPoolQuota';
-import { getT3codePlatformSpec } from './t3codePlatformRegistry';
+import { getProviderDriverLabel, isAccountBindableDriver } from './t3codePlatformRegistry';
 import { PLATFORM_LAUNCH_PATHS, type PlatformLaunchPathTarget } from '../../utils/platformLaunchPath';
 
 export type T3codeStatusTone = 'ready' | 'pending' | 'warning' | 'muted';
@@ -158,7 +159,7 @@ export function suggestInstanceName(
   account: T3CodeBindableAccountView | undefined,
   gatewayLabel: string,
 ): string {
-  const base = getT3codePlatformSpec(driver).label;
+  const base = getProviderDriverLabel(driver);
   if (!account) return base;
   if (account.isApiService) return `${base} · ${gatewayLabel}`;
   const raw = account.displayName?.trim() || account.email.split('@')[0]?.trim() || account.email;
@@ -166,7 +167,7 @@ export function suggestInstanceName(
   return `${base} · ${short}`;
 }
 
-export function makeProviderSlug(driver: T3CodeDriverKind): string {
+export function makeProviderSlug(driver: T3CodeAccountDriverKind): string {
   const prefix = driver === 'claudeAgent' ? 'claude' : driver.replace(/-/g, '_');
   const rand = globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 8);
   return `${prefix}_${rand}`;
@@ -258,13 +259,61 @@ export function resolveProviderRowStatus(
   if (!instance.enabled) {
     return { tone: 'muted', text: t('common.disabled'), needsRestart: false };
   }
+  const pathTarget = getT3codeRuntimePathTarget(instance.driver);
   if (!instance.boundAccountId && !instance.boundAccountEmail) {
+    const cliOrCustom = !isAccountBindableDriver(instance.driver) || Boolean(instance.hasCustomRouting);
+    if (runtime?.installed === false && runtime.status === 'error') {
+      return {
+        tone: 'warning',
+        text: pathTarget
+          ? t('t3code.providerWorkspace.runtimeNotFound', { app: PLATFORM_LAUNCH_PATHS[pathTarget].label })
+          : t('t3code.providerWorkspace.runtimeError'),
+        title: runtime.message,
+        needsRestart: false,
+        pathTarget,
+      };
+    }
+    if (runtime?.status === 'error') {
+      return {
+        tone: 'warning',
+        text: t('t3code.providerWorkspace.runtimeError'),
+        title: runtime.message,
+        needsRestart: false,
+      };
+    }
+    if (runtime?.authStatus === 'unauthenticated') {
+      return {
+        tone: 'warning',
+        text: t('t3code.providerWorkspace.authRequired'),
+        title: runtime.message,
+        needsRestart: false,
+      };
+    }
+    if (runtime?.availability === 'available' && runtime.modelCount > 0) {
+      const isLive = runtime.source === 'live';
+      const title = !isLive && runtime.checkedAt
+        ? `${t('common.apiBudget.offline')} · ${runtime.checkedAt}`
+        : runtime.message;
+      return {
+        tone: isLive ? 'ready' : 'muted',
+        text: t('t3code.providerWorkspace.modelsReady', { count: runtime.modelCount }),
+        title,
+        needsRestart: false,
+      };
+    }
+    if (cliOrCustom) {
+      return {
+        tone: t3Running ? 'pending' : 'muted',
+        text: t(t3Running ? 't3code.providerWorkspace.runtimePending' : 't3code.providerWorkspace.readyOnLaunch'),
+        title: runtime?.message,
+        needsRestart: false,
+      };
+    }
     return { tone: 'muted', text: t('t3code.providerWorkspace.unbound'), needsRestart: false };
   }
   if (t3Running && instance.modelRefreshPending) {
     return { tone: 'pending', text: t('t3code.providerWorkspace.runtimePending'), needsRestart: false };
   }
-  const pathTarget = getT3codeRuntimePathTarget(instance.driver);
   if (t3Running && runtime?.installed === false && runtime.status === 'error') {
     return {
       tone: 'warning',

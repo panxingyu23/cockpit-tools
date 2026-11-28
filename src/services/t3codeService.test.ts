@@ -16,7 +16,9 @@ test('account linking reads and writes the registered T3 Code commands with thei
         if (command === 'get_t3code_api_service_quota') return gatewayQuota;
         if (command === 'switch_t3code_provider_instance_account'
           || command === 'promote_t3code_provider_account'
-          || command === 'remove_t3code_provider_instance') return switched;
+          || command === 'remove_t3code_provider_instance'
+          || command === 'set_t3code_provider_instance_enabled'
+          || command === 'rename_t3code_provider_instance') return switched;
         return workspace;
       },
     },
@@ -41,6 +43,15 @@ test('account linking reads and writes the registered T3 Code commands with thei
   }), switched);
   assert.equal(await service.removeT3codeProviderInstance({
     t3InstanceId: null, instanceId: 'google-work', cockpitAccountId: 'google-account',
+  }), switched);
+  assert.equal(await service.removeT3codeProviderInstance({
+    t3InstanceId: null, instanceId: 'dsh', cockpitAccountId: null, rawDriver: 'acpRegistry',
+  }), switched);
+  assert.equal(await service.setT3codeProviderInstanceEnabled({
+    t3InstanceId: null, instanceId: 'pi', rawDriver: 'pi', enabled: false,
+  }), switched);
+  assert.equal(await service.renameT3codeProviderInstance({
+    t3InstanceId: null, instanceId: 'dsh', rawDriver: 'acpRegistry', displayName: 'DeepSeek ACP',
   }), switched);
   assert.equal(await service.refreshT3codeProviderAccountQuota({
     t3InstanceId: null, providerInstanceId: 'google-work',
@@ -68,6 +79,15 @@ test('account linking reads and writes the registered T3 Code commands with thei
     } },
     { command: 'remove_t3code_provider_instance', args: {
       t3InstanceId: null, instanceId: 'google-work', cockpitAccountId: 'google-account',
+    } },
+    { command: 'remove_t3code_provider_instance', args: {
+      t3InstanceId: null, instanceId: 'dsh', cockpitAccountId: null, rawDriver: 'acpRegistry',
+    } },
+    { command: 'set_t3code_provider_instance_enabled', args: {
+      t3InstanceId: null, instanceId: 'pi', rawDriver: 'pi', enabled: false,
+    } },
+    { command: 'rename_t3code_provider_instance', args: {
+      t3InstanceId: null, instanceId: 'dsh', rawDriver: 'acpRegistry', displayName: 'DeepSeek ACP',
     } },
     { command: 'refresh_t3code_provider_account_quota', args: { t3InstanceId: null, providerInstanceId: 'google-work' } },
   ]);
