@@ -178,18 +178,21 @@ pub(super) fn resolve_entry_enabled(
     }
 }
 
-pub(super) fn entry_has_custom_routing(
-    instance_id: &str,
-    driver: &str,
-    entry: Option<&Map<String, Value>>,
-    persisted: &PersistedBindingsMap,
-) -> bool {
-    if persisted
-        .get(instance_id)
-        .is_some_and(|saved| !saved.unlinked && !saved.account_id.is_empty())
-    {
-        return false;
+fn provider_entry_revision(state_dir: &Path, instance_id: &str, entry: Option<&Value>) -> String {
+    static SALT: std::sync::LazyLock<uuid::Uuid> = std::sync::LazyLock::new(uuid::Uuid::new_v4);
+    let mut hash = Sha256::new();
+    hash.update(SALT.as_bytes());
+    hash.update(state_dir.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    hash.update(instance_id.as_bytes());
+    hash.update([0]);
+    if let Some(entry) = entry {
+        hash.update(entry.to_string().as_bytes());
     }
+    format!("{:x}", hash.finalize())
+}
+
+fn entry_has_custom_routing(driver: &str, entry: Option<&Map<String, Value>>) -> bool {
     let Some(entry_obj) = entry else {
         return false;
     };
@@ -247,11 +250,8 @@ pub(super) fn entry_has_custom_routing(
                 continue;
             }
             let raw_val = item.get("value").and_then(Value::as_str).unwrap_or("");
-            if raw_val.replace('\\', "/").contains("/providers/cockpit/") {
-                continue;
-            }
             let has_val = !raw_val.trim().is_empty()
-                || item.get("secret").and_then(Value::as_bool) == Some(true)
+                || item.get("secret").is_some_and(|v| v.is_object() || v.as_bool() == Some(true))
                 || item.get("valueRedacted").and_then(Value::as_bool) == Some(true);
             if !has_val {
                 continue;
@@ -605,7 +605,7 @@ pub fn read_provider_runtime_status(t3_instance_id: &str) -> Vec<T3CodeProviderR
                 Some(entry_obj),
                 &persisted,
             )?;
-            let custom = entry_has_custom_routing(id, &logical_driver, Some(entry_obj), &persisted);
+            let custom = entry_has_custom_routing(&logical_driver, Some(entry_obj));
             read_provider_cache_runtime(
                 &state_dir,
                 id,
@@ -1537,7 +1537,7 @@ pub fn get_provider_workspace(
             .map(String::from);
         let enabled = resolve_entry_enabled(&instance_id, &raw_t3_driver, entry);
         let has_custom_routing =
-            entry_has_custom_routing(&instance_id, &driver, entry, &persisted);
+            entry_has_custom_routing(&driver, entry);
         let home_path = config_obj
             .and_then(|c| c.get("homePath"))
             .and_then(Value::as_str)
@@ -1748,6 +1748,7 @@ pub fn get_provider_workspace(
         let explicit_runtime_path = raw_instances.get(&instance_id)
             .is_some_and(|entry| launch_paths::t3_explicit_runtime_path(entry, &driver));
         provider_instances.push(T3CodeProviderInstanceView {
+            entry_revision: provider_entry_revision(&state_dir, &instance_id, raw_instances.get(&instance_id)),
             instance_id,
             driver,
             raw_driver: Some(raw_t3_driver),
@@ -2114,7 +2115,6 @@ async fn bind_provider_account(
     let settings = read_t3_settings_json(&state_dir)?;
     let raw_driver = extensions::t3_raw_driver_for_platform(driver)
         .ok_or_else(|| live::message("switchTargetChanged"))?;
-    let persisted_bindings = load_persisted_bindings(&state_dir);
     let mut entry = settings["providerInstances"]
         .get(instance_id)
         .cloned()
@@ -2123,9 +2123,6 @@ async fn bind_provider_account(
                 .then(|| json!({ "driver": raw_driver, "enabled": true, "config": {} }))
         })
         .ok_or_else(|| live::message("switchTargetChanged"))?;
-    if entry_has_custom_routing(instance_id, driver, entry.as_object(), &persisted_bindings) {
-        return Err(live::message("switchControlRejected"));
-    }
     let binding = prepare_provider_binding_entry(
         &state_dir, instance_id, driver, account_id, &mut entry, prepare_and_verify,
     ).await?;
@@ -2143,6 +2140,9 @@ async fn prepare_provider_binding_entry(
     entry: &mut Value,
     prepare_and_verify: bool,
 ) -> Result<PersistedProviderBinding, String> {
+    if entry_has_custom_routing(driver, entry.as_object()) {
+        return Err(live::message("switchControlRejected"));
+    }
     if matches!(driver, DRIVER_ANTIGRAVITY | DRIVER_CLAUDE) {
         let state_dir = state_dir.to_owned();
         let driver = driver.to_owned();
@@ -3275,8 +3275,8 @@ fn clear_project_enabled_true_overrides(
     let projects = settings
         .get_mut("projectSettingsOverrides")
         .and_then(Value::as_object_mut)?;
-    let mut changed = false;
-    for project in projects.values_mut() {
+    let mut changed = Map::new();
+    for (project_id, project) in projects.iter_mut() {
         let Some(instances) = project
             .get_mut("providerInstances")
             .and_then(Value::as_object_mut)
@@ -3287,11 +3287,11 @@ fn clear_project_enabled_true_overrides(
         {
             if override_entry.get("enabled") == Some(&Value::Bool(true)) {
                 override_entry.remove("enabled");
-                changed = true;
+                changed.insert(project_id.clone(), project.clone());
             }
         }
     }
-    changed.then(|| projects.clone())
+    (!changed.is_empty()).then_some(changed)
 }
 
 fn prepare_metadata_mutation_payload(
@@ -3428,7 +3428,7 @@ async fn mutate_provider_instance_metadata(
         .await
         .map_err(|error| error.to_string())??;
 
-    let disabling_active = row.enabled && new_enabled == Some(false);
+    let disabling_active = new_enabled == Some(false);
     let enabling = !row.enabled && new_enabled == Some(true);
     if workspace.t3_running && disabling_active {
         live::wait_for_active_runs(&state_dir, &instance_id).await?;
@@ -3439,7 +3439,7 @@ async fn mutate_provider_instance_metadata(
         match live::ProviderControl::connect(&target_id, &state_dir).await {
             Ok(Some(mut control)) => {
                 if disabling_active {
-                    let _ = control.detach_sessions(&state_dir, &row).await;
+                    control.detach_sessions(&state_dir, &row).await?;
                 }
                 let dir_for_read = state_dir.clone();
                 let id_for_read = instance_id.clone();
@@ -3458,7 +3458,7 @@ async fn mutate_provider_instance_metadata(
                 .await
                 .map_err(|error| error.to_string())??;
 
-                control
+                applied_live = control
                     .update_entry_metadata(
                         &state_dir,
                         &instance_id,
@@ -3489,7 +3489,6 @@ async fn mutate_provider_instance_metadata(
                     .await
                     .map_err(|error| error.to_string())??;
                 }
-                applied_live = true;
             }
             Ok(None) | Err(_) => {
                 let dir_for_write = state_dir.clone();
@@ -3747,7 +3746,7 @@ pub(crate) fn list_default_tray_provider_summaries() -> Vec<T3CodeTrayProviderSu
             continue;
         }
         let has_custom_routing =
-            entry_has_custom_routing(&instance_id, &driver, entry, &persisted);
+            entry_has_custom_routing(&driver, entry);
 
         let default_display = extensions::default_display_name(&driver);
         let display_name = entry
@@ -4185,7 +4184,8 @@ mod tests {
 
     #[test]
     fn effective_enabled_and_custom_routing_match_t3_semantics_without_leaking_secrets() {
-        let persisted = PersistedBindingsMap::new();
+        let secret_route = json!({"environment": [{"name": "OPENAI_API_KEY", "secret": {"id": "fixture"}}]});
+        assert!(entry_has_custom_routing(DRIVER_CODEX, secret_route.as_object()));
         // Either top-level false or config.enabled=false disables the instance.
         let top_true_cfg_false = json!({
             "driver": "codex",
@@ -4227,10 +4227,8 @@ mod tests {
             }
         });
         assert!(entry_has_custom_routing(
-            "gateway-codex",
             DRIVER_CODEX,
-            custom_codex.as_object(),
-            &persisted
+            custom_codex.as_object()
         ));
         assert_eq!(
             extract_sanitized_endpoint_summary(custom_codex.as_object(), false).as_deref(),
@@ -4248,10 +4246,8 @@ mod tests {
             "config": { "customModels": ["claude-sonnet-4-5"] }
         });
         assert!(entry_has_custom_routing(
-            "gateway-claude",
             DRIVER_CLAUDE,
-            custom_claude.as_object(),
-            &persisted
+            custom_claude.as_object()
         ));
         let summary = extract_sanitized_endpoint_summary(custom_claude.as_object(), false).unwrap();
         assert_eq!(summary, "https://gateway.example.test:8443");
@@ -4310,6 +4306,13 @@ mod tests {
             }
         });
         write_t3_settings_json(state, &initial).unwrap();
+
+        let (_, _, patch) = prepare_metadata_mutation_payload(
+            &mut initial.clone(), "gateway-claude", "claudeAgent", Some(false), None,
+        ).unwrap();
+        let changed = patch["projectSettingsOverrides"].as_object().unwrap();
+        assert_eq!(changed.len(), 1);
+        assert!(changed.contains_key("proj-a"));
 
         // Disabling cleans legacy config.enabled, clears only project enabled:true, and preserves secrets & customModels.
         apply_provider_metadata_edit_on_disk(

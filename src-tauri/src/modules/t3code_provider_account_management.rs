@@ -107,7 +107,20 @@ impl ProviderEdit {
 }
 
 fn save_edits(state_dir: &Path, edits: &[ProviderEdit]) -> Result<(), String> {
+    save_checked_edits(state_dir, edits, None)
+}
+
+fn save_checked_edits(
+    state_dir: &Path,
+    edits: &[ProviderEdit],
+    expected_revision: Option<(&str, &str)>,
+) -> Result<(), String> {
     let mut settings = read_t3_settings_json(state_dir)?;
+    if let Some((id, expected)) = expected_revision {
+        if super::provider_entry_revision(state_dir, id, settings["providerInstances"].get(id)) != expected {
+            return Err(live::message("switchTargetChanged"));
+        }
+    }
     let entries = settings
         .as_object_mut()
         .expect("validated settings")
@@ -806,6 +819,7 @@ pub async fn remove_provider_instance(
     instance_id: &str,
     expected_account_id: Option<&str>,
     expected_raw_driver: Option<&str>,
+    expected_revision: &str,
 ) -> Result<T3CodeProviderSwitchView, String> {
     if !extensions::is_valid_t3_instance_id(instance_id) {
         return Err(live::message("switchTargetChanged"));
@@ -829,6 +843,7 @@ pub async fn remove_provider_instance(
                 .or_else(|| extensions::t3_raw_driver_for_platform(&row.driver))
                 .unwrap_or(row.driver.as_str());
             row.instance_id == instance_id
+                && row.entry_revision == expected_revision
                 && expected_account_id == row.bound_account_id.as_deref()
                 && expected_raw_driver.is_none_or(|expected| expected == actual_raw)
         })
@@ -873,7 +888,7 @@ pub async fn remove_provider_instance(
     } else {
         ProviderEdit::Remove(instance_id.to_owned())
     };
-    save_edits(&state_dir, std::slice::from_ref(&edit))?;
+    save_checked_edits(&state_dir, std::slice::from_ref(&edit), Some((instance_id, expected_revision)))?;
     let clear_selection = (|| {
         let mut selections = load_default_selections(&state_dir)?;
         if selections
@@ -938,6 +953,20 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn stale_confirmation_preserves_replacement_with_same_id_and_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let original = json!({"driver": "acpRegistry", "config": {"commandPath": "original"}});
+        let revision = super::super::provider_entry_revision(state, "work", Some(&original));
+        let replacement = json!({"driver": "acpRegistry", "config": {"commandPath": "replacement"}});
+        let settings = json!({"providerInstances": {"work": replacement}});
+        write_t3_settings_json(state, &settings).unwrap();
+        let edit = ProviderEdit::Remove("work".into());
+        assert!(save_checked_edits(state, &[edit], Some(("work", &revision))).is_err());
+        assert_eq!(read_t3_settings_json(state).unwrap(), settings);
     }
 
     #[test]

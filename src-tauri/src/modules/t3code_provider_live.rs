@@ -266,9 +266,17 @@ impl ProviderControl {
         patch: Value,
         expected_enabled: bool,
         expected_display_name: Option<&str>,
-    ) -> Result<(), String> {
-        let matches_expected = |saved: &Value| {
-            saved["driver"].as_str() == Some(raw_driver)
+    ) -> Result<bool, String> {
+        let matches_expected = |settings: &Value| {
+            let saved = &settings["providerInstances"][instance_id];
+            let project_still_enabled = !expected_enabled && expected_display_name.is_none()
+                && settings["projectSettingsOverrides"].as_object().is_some_and(|projects| {
+                    projects.values().any(|project| {
+                        project["providerInstances"][instance_id]["enabled"] == true
+                    })
+                });
+            !project_still_enabled
+                && saved["driver"].as_str() == Some(raw_driver)
                 && super::resolve_entry_enabled(instance_id, raw_driver, saved.as_object())
                     == expected_enabled
                 && expected_display_name
@@ -290,22 +298,21 @@ impl ProviderControl {
             .await;
         match response {
             Ok(settings) => {
-                if matches_expected(&settings["providerInstances"][instance_id]) {
-                    Ok(())
+                if matches_expected(&settings) {
+                    Ok(true)
                 } else {
                     Err(message("switchControlRejected"))
                 }
             }
             Err(error) if error == message("switchControlUnavailable") => {
                 let dir = state_dir.to_path_buf();
-                let id = instance_id.to_owned();
                 let confirmed = tokio::task::spawn_blocking(move || read_t3_settings_json(&dir))
                     .await
                     .ok()
                     .and_then(Result::ok)
-                    .is_some_and(|disk| matches_expected(&disk["providerInstances"][&id]));
+                    .is_some_and(|disk| matches_expected(&disk));
                 if confirmed {
-                    Ok(())
+                    Ok(false)
                 } else {
                     Err(error)
                 }
@@ -673,7 +680,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            for _ in 0..2 {
+            for attempt in 0..3 {
                 let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
                 let request: Value = serde_json::from_str(&frame).unwrap();
                 assert_eq!(request["tag"], "server.updateSettings");
@@ -706,7 +713,12 @@ mod tests {
                     "exit": {
                         "_tag": "Success",
                         "value": {
-                            "providerInstances": provider_instances
+                            "providerInstances": provider_instances,
+                            "projectSettingsOverrides": if attempt == 0 {
+                                json!({"fixture": {"providerInstances": {"magpie": {"enabled": true}}}})
+                            } else {
+                                json!({})
+                            }
                         }
                     }
                 });
@@ -732,7 +744,10 @@ mod tests {
             ],
             "config": { "customModels": ["claude-sonnet-4-5"] }
         });
-        control
+        assert!(control.update_entry_metadata(
+            dir.path(), "magpie", "claudeAgent", disabled_entry.clone(), json!({}), false, None,
+        ).await.is_err());
+        assert!(control
             .update_entry_metadata(
                 dir.path(),
                 "magpie",
@@ -743,7 +758,7 @@ mod tests {
                 None,
             )
             .await
-            .unwrap();
+            .unwrap());
 
         let renamed_entry = json!({
             "driver": "acpRegistry",
@@ -757,7 +772,7 @@ mod tests {
                 dir.path(),
                 "dsh",
                 "acpRegistry",
-                renamed_entry,
+                renamed_entry.clone(),
                 json!({}),
                 true,
                 Some("DeepSeek ACP Renamed"),
@@ -765,5 +780,11 @@ mod tests {
             .await
             .unwrap();
         server.await.unwrap();
+        super::super::write_t3_settings_json(
+            dir.path(), &json!({"providerInstances": {"dsh": renamed_entry}}),
+        ).unwrap();
+        assert!(!control.update_entry_metadata(
+            dir.path(), "dsh", "acpRegistry", renamed_entry, json!({}), true, Some("DeepSeek ACP Renamed"),
+        ).await.unwrap());
     }
 }

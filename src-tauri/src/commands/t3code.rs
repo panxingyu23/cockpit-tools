@@ -313,12 +313,14 @@ pub async fn remove_t3code_provider_instance(
     instance_id: String,
     cockpit_account_id: Option<String>,
     raw_driver: Option<String>,
+    entry_revision: String,
 ) -> Result<T3CodeProviderSwitchView, String> {
     let view = t3code_provider_bindings::remove_provider_instance(
         t3_instance_id.as_deref(),
         &instance_id,
         cockpit_account_id.as_deref(),
         raw_driver.as_deref(),
+        &entry_revision,
     )
     .await?;
     let _ = tray::update_tray_menu(&app);

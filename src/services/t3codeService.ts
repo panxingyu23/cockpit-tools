@@ -155,12 +155,14 @@ export function updateT3codeProviderInstance(params: {
 export function removeT3codeProviderInstance(params: {
   t3InstanceId: string | null;
   instanceId: string;
+  entryRevision: string;
   cockpitAccountId?: string | null;
   rawDriver?: string | null;
 }): Promise<T3CodeProviderSwitchView> {
   return invoke('remove_t3code_provider_instance', {
     t3InstanceId: params.t3InstanceId,
     instanceId: params.instanceId,
+    entryRevision: params.entryRevision,
     cockpitAccountId: params.cockpitAccountId,
     ...(params.rawDriver !== undefined ? { rawDriver: params.rawDriver } : {}),
   });

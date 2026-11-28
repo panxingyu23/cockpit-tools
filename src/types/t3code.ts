@@ -110,6 +110,7 @@ export interface T3CodeProviderRuntimeView {
 }
 
 export interface T3CodeProviderInstanceView {
+  entryRevision?: string;
   instanceId: string;
   driver: T3CodeDriverKind;
   rawDriver?: string;

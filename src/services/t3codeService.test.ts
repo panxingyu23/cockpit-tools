@@ -42,10 +42,10 @@ test('account linking reads and writes the registered T3 Code commands with thei
     t3InstanceId: null, providerInstanceId: 'google-work', cockpitAccountId: 'google-account',
   }), switched);
   assert.equal(await service.removeT3codeProviderInstance({
-    t3InstanceId: null, instanceId: 'google-work', cockpitAccountId: 'google-account',
+    t3InstanceId: null, entryRevision: 'fixture-revision', instanceId: 'google-work', cockpitAccountId: 'google-account',
   }), switched);
   assert.equal(await service.removeT3codeProviderInstance({
-    t3InstanceId: null, instanceId: 'dsh', cockpitAccountId: null, rawDriver: 'acpRegistry',
+    t3InstanceId: null, entryRevision: 'fixture-revision', instanceId: 'dsh', cockpitAccountId: null, rawDriver: 'acpRegistry',
   }), switched);
   assert.equal(await service.setT3codeProviderInstanceEnabled({
     t3InstanceId: null, instanceId: 'pi', rawDriver: 'pi', enabled: false,
@@ -78,10 +78,10 @@ test('account linking reads and writes the registered T3 Code commands with thei
       t3InstanceId: null, providerInstanceId: 'google-work', cockpitAccountId: 'google-account',
     } },
     { command: 'remove_t3code_provider_instance', args: {
-      t3InstanceId: null, instanceId: 'google-work', cockpitAccountId: 'google-account',
+      t3InstanceId: null, entryRevision: 'fixture-revision', instanceId: 'google-work', cockpitAccountId: 'google-account',
     } },
     { command: 'remove_t3code_provider_instance', args: {
-      t3InstanceId: null, instanceId: 'dsh', cockpitAccountId: null, rawDriver: 'acpRegistry',
+      t3InstanceId: null, entryRevision: 'fixture-revision', instanceId: 'dsh', cockpitAccountId: null, rawDriver: 'acpRegistry',
     } },
     { command: 'set_t3code_provider_instance_enabled', args: {
       t3InstanceId: null, instanceId: 'pi', rawDriver: 'pi', enabled: false,

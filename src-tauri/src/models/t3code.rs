@@ -204,6 +204,8 @@ pub(crate) struct T3CodePendingDefaultView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct T3CodeProviderInstanceView {
+    #[serde(default)]
+    pub entry_revision: String,
     pub instance_id: String,
     pub driver: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -437,7 +437,9 @@ export function useT3codeWorkspaceController() {
     setBusyInstanceId(instance.instanceId);
     setMessage(null);
     try {
+      if (!instance.entryRevision) throw new Error(t('t3code.providerWorkspace.switchTargetChanged'));
       const result = await service.removeT3codeProviderInstance({
+        entryRevision: instance.entryRevision,
         t3InstanceId: targetId === DEFAULT_T3_INSTANCE ? null : targetId,
         instanceId: instance.instanceId,
         cockpitAccountId: instance.boundAccountId ?? null,
@@ -449,7 +451,7 @@ export function useT3codeWorkspaceController() {
     } finally {
       setBusyInstanceId(null);
     }
-  }, [targetId]);
+  }, [targetId, t]);
 
   return {
     targetId,
