@@ -134,6 +134,8 @@ export function T3codeAccountLinkPage({ onNavigate }: T3codeAccountLinkPageProps
         }}
         onSetDefault={(instance) => void controller.promoteProviderAccount(instance)}
         onSwitch={(instance) => setModal({ kind: 'switch', instance })}
+        onToggleEnabled={(instance) => void controller.toggleProviderEnabled(instance)}
+        onRename={(instance) => setModal({ kind: 'rename', instance })}
         onRemove={(instance) => setModal({ kind: 'remove', instance })}
         onConfigureRuntime={(instance) => setModal({ kind: 'runtime', instance })}
         onRefreshAll={() => void controller.handleRefreshAll()}
@@ -150,6 +152,7 @@ export function T3codeAccountLinkPage({ onNavigate }: T3codeAccountLinkPageProps
           onClose={() => setModal(null)}
           onAdd={controller.addProviderAccount}
           onSwitch={controller.switchProviderAccount}
+          onRename={controller.renameProviderInstance}
           onRemove={controller.removeProviderInstance}
           onNavigate={onNavigate}
         />

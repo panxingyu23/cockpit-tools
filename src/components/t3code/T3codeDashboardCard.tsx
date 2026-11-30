@@ -11,7 +11,7 @@ import type { Page } from '../../types/navigation';
 import type { T3CodeProviderInstanceView, T3CodeProviderWorkspaceView } from '../../types/t3code';
 import { formatCodexProviderQuota } from '../../utils/codexProviderPoolQuota';
 import { getPlatformLabel, renderPlatformIcon } from '../../utils/platformMeta';
-import { getT3codePlatformSpec } from './t3codePlatformRegistry';
+import { getT3codePlatformSpec, isAccountBindableDriver } from './t3codePlatformRegistry';
 import {
   T3codeAccountPlanBadge,
   formatT3codeQuotaWindow,
@@ -87,13 +87,13 @@ export function T3codeDashboardCard({
 
   const gatewayName = t('common.apiBudget.gatewayName');
   const activeProviders = (workspace?.providerInstances ?? []).filter(
-    (item) => item.enabled && (item.boundAccountId || item.boundAccountEmail),
+    (item) => item.enabled && isAccountBindableDriver(item.driver) && (item.boundAccountId || item.boundAccountEmail),
   );
   const primarySlot = activeProviders[0] ?? null;
   const secondarySlot = activeProviders[1] ?? null;
 
   const renderSlotContent = (instance: T3CodeProviderInstanceView | null, emptyText: string) => {
-    if (!instance) {
+    if (!instance || !isAccountBindableDriver(instance.driver)) {
       return <div className="empty-slot">{emptyText}</div>;
     }
     const spec = getT3codePlatformSpec(instance.driver);

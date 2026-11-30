@@ -25,7 +25,8 @@
       // in Cockpit's local workspace so quotas and switches use the same account.
       const managedAcp = entry.driverKind === 'acpRegistry' && state?.environmentId &&
         props.environmentId === state.environmentId
-        ? state.workspace?.providerInstances?.find(row => row.instanceId === entry.instanceId)
+        ? state.workspace?.providerInstances?.find(row =>
+            row.instanceId === entry.instanceId && row.driver !== 'acpRegistry')
         : null;
       const instanceOptions = props.modelOptionsByInstance?.get?.(entry.instanceId);
       const effectiveModel = props.model === 'antigravity-default'

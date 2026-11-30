@@ -369,10 +369,6 @@
   justify-content: flex-end;
 }
 
-.t3code-overview-entry-actions:has(> .t3code-overview-default-tag):not(:has(> .t3code-overview-switch)) {
-  flex-wrap: nowrap;
-}
-
 .t3code-overview-default-tag {
   min-width: 0;
   overflow: hidden;
@@ -952,6 +948,40 @@
   text-align: center;
   color: var(--text-secondary);
   font-size: 13px;
+}
+
+.t3code-overview-entry.is-disabled .t3code-overview-account-name {
+  opacity: 0.68;
+}
+
+.t3code-rename-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.t3code-rename-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.t3code-rename-input {
+  width: 100%;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  font-size: 13.5px;
+}
+
+.t3code-rename-input:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 20%, transparent);
 }
 
 @media (max-width: 560px) {

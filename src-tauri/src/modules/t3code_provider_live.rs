@@ -257,6 +257,70 @@ impl ProviderControl {
         }
     }
 
+    pub(super) async fn update_entry_metadata(
+        &mut self,
+        state_dir: &Path,
+        instance_id: &str,
+        raw_driver: &str,
+        entry: Value,
+        patch: Value,
+        expected_enabled: bool,
+        expected_display_name: Option<&str>,
+    ) -> Result<bool, String> {
+        let matches_expected = |settings: &Value| {
+            let saved = &settings["providerInstances"][instance_id];
+            let project_still_enabled = !expected_enabled && expected_display_name.is_none()
+                && settings["projectSettingsOverrides"].as_object().is_some_and(|projects| {
+                    projects.values().any(|project| {
+                        project["providerInstances"][instance_id]["enabled"] == true
+                    })
+                });
+            !project_still_enabled
+                && saved["driver"].as_str() == Some(raw_driver)
+                && super::resolve_entry_enabled(instance_id, raw_driver, saved.as_object())
+                    == expected_enabled
+                && expected_display_name
+                    .is_none_or(|expected| saved["displayName"].as_str() == Some(expected))
+        };
+        let response = self
+            .call(
+                "server.updateSettings",
+                json!({
+                    "patch": patch,
+                    "providerInstanceMutation": {
+                        "operation": "upsert",
+                        "instanceId": instance_id,
+                        "instance": entry,
+                    },
+                }),
+                RPC_TIMEOUT,
+            )
+            .await;
+        match response {
+            Ok(settings) => {
+                if matches_expected(&settings) {
+                    Ok(true)
+                } else {
+                    Err(message("switchControlRejected"))
+                }
+            }
+            Err(error) if error == message("switchControlUnavailable") => {
+                let dir = state_dir.to_path_buf();
+                let confirmed = tokio::task::spawn_blocking(move || read_t3_settings_json(&dir))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some_and(|disk| matches_expected(&disk));
+                if confirmed {
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn refresh_models(&mut self, provider_id: &str) -> Result<(), String> {
         timeout(MODEL_REFRESH_TIMEOUT, async {
             for attempt in 0..8 {
@@ -312,11 +376,15 @@ impl ProviderControl {
     ) -> Result<(), String> {
         let state_dir = state_dir.to_path_buf();
         let instance = provider.instance_id.clone();
-        let driver = extensions::t3_raw_driver_for_platform(&provider.driver)
-            .ok_or_else(|| message("switchTargetChanged"))?;
+        let driver = extensions::raw_t3_driver_for_workspace_driver(
+            &provider.driver,
+            provider.raw_driver.as_deref(),
+        )
+        .map(str::to_owned)
+        .ok_or_else(|| message("switchTargetChanged"))?;
         timeout(SESSION_DETACH_TIMEOUT, async {
             let attachments = read_sessions(&state_dir, {
-                move |db| sessions::attached_sessions(db, &instance, driver)
+                move |db| sessions::attached_sessions(db, &instance, &driver)
             })
             .await?;
             let mut effects = Vec::with_capacity(attachments.len());
@@ -386,6 +454,11 @@ impl ProviderControl {
         );
         let (previous, snapshot) = tokio::task::spawn_blocking(move || {
             let settings = read_t3_settings_json(&dir)?;
+            if super::entry_has_custom_routing(
+                &driver, settings["providerInstances"][&id].as_object(),
+            ) {
+                return Err(message("switchControlRejected"));
+            }
             let previous = settings["providerInstances"]
                 .get(&id)
                 .cloned()
@@ -402,6 +475,12 @@ impl ProviderControl {
         .map_err(|error| error.to_string())??;
 
         self.prepare_switch(state_dir, provider).await?;
+        let current = read_t3_settings_json(state_dir)?;
+        if super::provider_entry_revision(
+            state_dir, &provider.instance_id, current["providerInstances"].get(&provider.instance_id),
+        ) != provider.entry_revision {
+            return Err(message("switchTargetChanged"));
+        }
         let pending_binding = PendingBinding::keep_visible(state_dir, vec![provider.clone()])?;
         let mut reload_attempted = false;
         let apply = async {
@@ -602,5 +681,121 @@ mod tests {
         );
         assert!(has_generation(&reloaded, "new"));
         assert!(!has_generation(&reloaded, "old"));
+    }
+
+    #[tokio::test]
+    async fn metadata_updates_acknowledge_disabling_and_rename_without_bumping_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for attempt in 0..3 {
+                let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                let request: Value = serde_json::from_str(&frame).unwrap();
+                assert_eq!(request["tag"], "server.updateSettings");
+                let instance_id = request["payload"]["providerInstanceMutation"]["instanceId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let mut saved_instance =
+                    request["payload"]["providerInstanceMutation"]["instance"].clone();
+                // Simulate T3 redacting sensitive env values on RPC echo while keeping non-generation env intact.
+                assert!(!has_generation(&saved_instance, "unexpected"));
+                assert!(saved_instance["environment"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|item| item["name"] != GENERATION_ENV));
+                if let Some(env) = saved_instance["environment"].as_array_mut() {
+                    for item in env {
+                        if item["sensitive"] == true {
+                            item["value"] = json!("");
+                            item["valueRedacted"] = json!(true);
+                        }
+                    }
+                }
+                let mut provider_instances = serde_json::Map::new();
+                provider_instances.insert(instance_id, saved_instance);
+                let response = json!({
+                    "_tag": "Exit",
+                    "requestId": request["id"],
+                    "exit": {
+                        "_tag": "Success",
+                        "value": {
+                            "providerInstances": provider_instances,
+                            "projectSettingsOverrides": if attempt == 0 {
+                                json!({"fixture": {"providerInstances": {"magpie": {"enabled": true}}}})
+                            } else {
+                                json!({})
+                            }
+                        }
+                    }
+                });
+                socket
+                    .send(Message::Text(response.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let (socket, _) = connect_async(format!("ws://{address}")).await.unwrap();
+        let mut control = ProviderControl {
+            socket,
+            sequence: 0,
+        };
+        let disabled_entry = json!({
+            "driver": "claudeAgent",
+            "displayName": "magpie",
+            "enabled": false,
+            "environment": [
+                { "name": "ANTHROPIC_BASE_URL", "value": "http://127.0.0.1:3425", "sensitive": false },
+                { "name": "ANTHROPIC_AUTH_TOKEN", "value": "sk-secret", "sensitive": true }
+            ],
+            "config": { "customModels": ["claude-sonnet-4-5"] }
+        });
+        assert!(control.update_entry_metadata(
+            dir.path(), "magpie", "claudeAgent", disabled_entry.clone(), json!({}), false, None,
+        ).await.is_err());
+        assert!(control
+            .update_entry_metadata(
+                dir.path(),
+                "magpie",
+                "claudeAgent",
+                disabled_entry,
+                json!({}),
+                false,
+                None,
+            )
+            .await
+            .unwrap());
+
+        let renamed_entry = json!({
+            "driver": "acpRegistry",
+            "displayName": "DeepSeek ACP Renamed",
+            "enabled": true,
+            "environment": [{ "name": "ELECTRON_RUN_AS_NODE", "value": "1", "sensitive": false }],
+            "config": { "commandPath": "dsh", "source": "local" }
+        });
+        control
+            .update_entry_metadata(
+                dir.path(),
+                "dsh",
+                "acpRegistry",
+                renamed_entry.clone(),
+                json!({}),
+                true,
+                Some("DeepSeek ACP Renamed"),
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+        super::super::write_t3_settings_json(
+            dir.path(), &json!({"providerInstances": {"dsh": renamed_entry}}),
+        ).unwrap();
+        assert!(!control.update_entry_metadata(
+            dir.path(), "dsh", "acpRegistry", renamed_entry, json!({}), true, Some("DeepSeek ACP Renamed"),
+        ).await.unwrap());
     }
 }

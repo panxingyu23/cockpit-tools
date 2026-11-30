@@ -107,7 +107,20 @@ impl ProviderEdit {
 }
 
 fn save_edits(state_dir: &Path, edits: &[ProviderEdit]) -> Result<(), String> {
+    save_checked_edits(state_dir, edits, None)
+}
+
+fn save_checked_edits(
+    state_dir: &Path,
+    edits: &[ProviderEdit],
+    expected_revision: Option<(&str, &str)>,
+) -> Result<(), String> {
     let mut settings = read_t3_settings_json(state_dir)?;
+    if let Some((id, expected)) = expected_revision {
+        if super::provider_entry_revision(state_dir, id, settings["providerInstances"].get(id)) != expected {
+            return Err(live::message("switchTargetChanged"));
+        }
+    }
     let entries = settings
         .as_object_mut()
         .expect("validated settings")
@@ -239,17 +252,25 @@ fn account_for_provider<'a>(
         .find(|account| Some(account.id.as_str()) == provider.bound_account_id.as_deref())
 }
 
-fn default_entry(entries: &Value, driver: &str) -> Result<Value, String> {
-    let raw_driver = extensions::t3_raw_driver_for_platform(driver)
-        .ok_or_else(|| live::message("switchTargetChanged"))?;
+fn default_entry_for_raw_driver(
+    entries: &Value,
+    instance_id: &str,
+    raw_driver: &str,
+) -> Result<Value, String> {
     let entry = entries
-        .get(driver)
+        .get(instance_id)
         .cloned()
         .unwrap_or_else(|| json!({"driver": raw_driver, "config": {}}));
     if entry["driver"] != raw_driver {
         return Err(live::message("switchTargetChanged"));
     }
     Ok(entry)
+}
+
+fn default_entry(entries: &Value, driver: &str) -> Result<Value, String> {
+    let raw_driver = extensions::t3_raw_driver_for_platform(driver)
+        .ok_or_else(|| live::message("switchTargetChanged"))?;
+    default_entry_for_raw_driver(entries, driver, raw_driver)
 }
 
 async fn prepare_edit(
@@ -350,6 +371,9 @@ fn promotion_targets<'a>(
                 && row.bound_account_id.as_ref() == Some(&selection.account_id)
         })
         .ok_or_else(|| live::message("switchTargetChanged"))?;
+    if source.has_custom_routing {
+        return Err(live::message("switchControlRejected"));
+    }
     let accounts = match driver {
         super::DRIVER_CODEX => &workspace.codex_accounts,
         super::DRIVER_ANTIGRAVITY => &workspace.antigravity_accounts,
@@ -366,10 +390,11 @@ fn promotion_targets<'a>(
         .iter()
         .find(|row| row.driver == driver && row.instance_id == driver);
     let previous_account = previous_default.and_then(|row| account_for_provider(accounts, row));
-    if previous_default
-        .is_some_and(|row| row.bound_account_id.is_some() || row.bound_account_email.is_some())
-        && previous_account.is_none()
-    {
+    if previous_default.is_some_and(|row| {
+        row.has_custom_routing
+            || ((row.bound_account_id.is_some() || row.bound_account_email.is_some())
+                && previous_account.is_none())
+    }) {
         return Err(live::message("defaultAccountUnavailable"));
     }
     Ok(PromotionTargets {
@@ -793,7 +818,12 @@ pub async fn remove_provider_instance(
     t3_instance_id: Option<&str>,
     instance_id: &str,
     expected_account_id: Option<&str>,
+    expected_raw_driver: Option<&str>,
+    expected_revision: &str,
 ) -> Result<T3CodeProviderSwitchView, String> {
+    if !extensions::is_valid_t3_instance_id(instance_id) {
+        return Err(live::message("switchTargetChanged"));
+    }
     let id = t3_instance_id.map(str::to_owned);
     let (state_dir, workspace, reservation) = tokio::task::spawn_blocking(move || {
         let (id, state_dir) = resolve_state_dir_for_t3_instance(id.as_deref())?;
@@ -807,16 +837,39 @@ pub async fn remove_provider_instance(
         .provider_instances
         .iter()
         .find(|row| {
-            row.instance_id == instance_id && expected_account_id == row.bound_account_id.as_deref()
+            let actual_raw = row
+                .raw_driver
+                .as_deref()
+                .or_else(|| extensions::t3_raw_driver_for_platform(&row.driver))
+                .unwrap_or(row.driver.as_str());
+            row.instance_id == instance_id
+                && row.entry_revision == expected_revision
+                && expected_account_id == row.bound_account_id.as_deref()
+                && expected_raw_driver.is_none_or(|expected| expected == actual_raw)
         })
         .ok_or_else(|| live::message("switchTargetChanged"))?;
+    let observed_raw_driver = row
+        .raw_driver
+        .as_deref()
+        .or_else(|| extensions::raw_t3_driver_for_workspace_driver(&row.driver, None))
+        .ok_or_else(|| live::message("switchTargetChanged"))?
+        .to_owned();
     let control = control_for_changes(&workspace, &state_dir, std::slice::from_ref(row)).await?;
     let generation = uuid::Uuid::new_v4().to_string();
+    let settings = read_t3_settings_json(&state_dir)?;
+    if let Some(existing) = settings["providerInstances"].get(instance_id) {
+        if existing["driver"].as_str() != Some(observed_raw_driver.as_str()) {
+            return Err(live::message("switchTargetChanged"));
+        }
+    }
     let edit = if row.is_builtin_default {
         // T3 recreates a missing built-in provider. Keep its entry disabled and
         // unlink its Cockpit account so the platform can accept another one.
-        let settings = read_t3_settings_json(&state_dir)?;
-        let mut entry = default_entry(&settings["providerInstances"], &row.driver)?;
+        let mut entry = default_entry_for_raw_driver(
+            &settings["providerInstances"],
+            instance_id,
+            &observed_raw_driver,
+        )?;
         set_provider_entry_enabled(
             entry
                 .as_object_mut()
@@ -835,7 +888,7 @@ pub async fn remove_provider_instance(
     } else {
         ProviderEdit::Remove(instance_id.to_owned())
     };
-    save_edits(&state_dir, std::slice::from_ref(&edit))?;
+    save_checked_edits(&state_dir, std::slice::from_ref(&edit), Some((instance_id, expected_revision)))?;
     let clear_selection = (|| {
         let mut selections = load_default_selections(&state_dir)?;
         if selections
@@ -900,6 +953,20 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn stale_confirmation_preserves_replacement_with_same_id_and_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let original = json!({"driver": "acpRegistry", "config": {"commandPath": "original"}});
+        let revision = super::super::provider_entry_revision(state, "work", Some(&original));
+        let replacement = json!({"driver": "acpRegistry", "config": {"commandPath": "replacement"}});
+        let settings = json!({"providerInstances": {"work": replacement}});
+        write_t3_settings_json(state, &settings).unwrap();
+        let edit = ProviderEdit::Remove("work".into());
+        assert!(save_checked_edits(state, &[edit], Some(("work", &revision))).is_err());
+        assert_eq!(read_t3_settings_json(state).unwrap(), settings);
     }
 
     #[test]

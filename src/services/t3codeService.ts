@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   T3CodeAccount,
-  T3CodeDriverKind,
+  T3CodeAccountDriverKind,
   T3CodeNativeSettings,
   T3CodeProviderRuntimeView,
   T3CodeProviderSwitchView,
@@ -103,7 +103,7 @@ export function installT3codeAntigravityRuntime(instanceId: string, t3InstanceId
 export function bindT3codeProviderInstanceAccount(params: {
   t3InstanceId: string | null;
   providerInstanceId: string;
-  driver: T3CodeDriverKind;
+  driver: T3CodeAccountDriverKind;
   cockpitAccountId: string;
 }): Promise<T3CodeProviderWorkspaceView> {
   return invoke('bind_t3code_provider_instance_account', params);
@@ -112,7 +112,7 @@ export function bindT3codeProviderInstanceAccount(params: {
 export function switchT3codeProviderInstanceAccount(params: {
   t3InstanceId: string | null;
   providerInstanceId: string;
-  driver: T3CodeDriverKind;
+  driver: T3CodeAccountDriverKind;
   cockpitAccountId: string;
 }): Promise<T3CodeProviderSwitchView> {
   return invoke('switch_t3code_provider_instance_account', params);
@@ -121,7 +121,7 @@ export function switchT3codeProviderInstanceAccount(params: {
 export function createT3codeProviderInstance(params: {
   t3InstanceId: string | null;
   instanceId: string;
-  driver: T3CodeDriverKind;
+  driver: T3CodeAccountDriverKind;
   displayName: string;
   bindAccountId?: string | null;
   enabled?: boolean;
@@ -137,7 +137,7 @@ export function createT3codeProviderInstance(params: {
 export function updateT3codeProviderInstance(params: {
   t3InstanceId: string | null;
   instanceId: string;
-  driver: T3CodeDriverKind;
+  driver: T3CodeAccountDriverKind;
   displayName?: string;
   enabled: boolean;
 }): Promise<T3CodeProviderWorkspaceView> {
@@ -155,9 +155,45 @@ export function updateT3codeProviderInstance(params: {
 export function removeT3codeProviderInstance(params: {
   t3InstanceId: string | null;
   instanceId: string;
+  entryRevision: string;
   cockpitAccountId?: string | null;
+  rawDriver?: string | null;
 }): Promise<T3CodeProviderSwitchView> {
-  return invoke('remove_t3code_provider_instance', params);
+  return invoke('remove_t3code_provider_instance', {
+    t3InstanceId: params.t3InstanceId,
+    instanceId: params.instanceId,
+    entryRevision: params.entryRevision,
+    cockpitAccountId: params.cockpitAccountId,
+    ...(params.rawDriver !== undefined ? { rawDriver: params.rawDriver } : {}),
+  });
+}
+
+export function setT3codeProviderInstanceEnabled(params: {
+  t3InstanceId: string | null;
+  instanceId: string;
+  rawDriver?: string | null;
+  enabled: boolean;
+}): Promise<T3CodeProviderSwitchView> {
+  return invoke('set_t3code_provider_instance_enabled', {
+    t3InstanceId: params.t3InstanceId,
+    instanceId: params.instanceId,
+    rawDriver: params.rawDriver ?? null,
+    enabled: params.enabled,
+  });
+}
+
+export function renameT3codeProviderInstance(params: {
+  t3InstanceId: string | null;
+  instanceId: string;
+  rawDriver?: string | null;
+  displayName: string;
+}): Promise<T3CodeProviderSwitchView> {
+  return invoke('rename_t3code_provider_instance', {
+    t3InstanceId: params.t3InstanceId,
+    instanceId: params.instanceId,
+    rawDriver: params.rawDriver ?? null,
+    displayName: params.displayName,
+  });
 }
 
 export function promoteT3codeProviderAccount(params: {

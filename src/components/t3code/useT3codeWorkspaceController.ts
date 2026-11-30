@@ -3,12 +3,13 @@ import { listen } from '@tauri-apps/api/event';
 import { useTranslation } from 'react-i18next';
 import { useDurableUiBooleanSetting } from '../../hooks/useDurableUiSetting';
 import * as service from '../../services/t3codeService';
-import { getAccountsForDriver, getDefaultProvider, getT3codePlatformSpec } from './t3codePlatformRegistry';
+import { getAccountsForDriver, getDefaultProvider, getT3codePlatformSpec, isAccountBindableDriver } from './t3codePlatformRegistry';
 import { useAccountStore } from '../../stores/useAccountStore';
 import { useClaudeAccountStore } from '../../stores/useClaudeAccountStore';
 import { useCodexAccountStore } from '../../stores/useCodexAccountStore';
 import { useT3codeInstanceStore } from '../../stores/useT3codeInstanceStore';
 import type {
+  T3CodeAccountDriverKind,
   T3CodeDriverKind,
   T3CodeProviderInstanceView,
   T3CodeProviderRuntimeView,
@@ -183,9 +184,15 @@ export function useT3codeWorkspaceController() {
     };
   }, [targetId, loadWorkspace]);
 
+  const workspaceRef = useRef<T3CodeProviderWorkspaceView | null>(null);
+  workspaceRef.current = workspace;
+  const busyRef = useRef(false);
+  busyRef.current = Boolean(busyInstanceId) || refreshingAll || restarting;
+
   useEffect(() => {
     let active = true;
     let timer: number | undefined;
+    let tick = 0;
     const pollRuntime = async () => {
       try {
         const rows = await service.getT3codeProviderRuntimeStatus(targetId);
@@ -194,6 +201,12 @@ export function useT3codeWorkspaceController() {
             target: targetId,
             rows: new Map(rows.map((row) => [row.instanceId, row])),
           });
+          tick += 1;
+          const knownIds = new Set(workspaceRef.current?.providerInstances.map((item) => item.instanceId));
+          const hasUnseenProvider = rows.some((row) => !knownIds.has(row.instanceId));
+          if (!busyRef.current && (hasUnseenProvider || tick % 3 === 0)) {
+            void loadWorkspace(targetId, true);
+          }
         }
       } catch {
         if (active) setLiveRuntime({ target: targetId, rows: new Map() });
@@ -206,7 +219,7 @@ export function useT3codeWorkspaceController() {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [targetId]);
+  }, [targetId, loadWorkspace]);
 
   const gatewayName = t('codex.apiService.title');
   const activeWorkspace = useMemo(() => {
@@ -308,12 +321,15 @@ export function useT3codeWorkspaceController() {
   }, [restarting, busyInstanceId, startInstance, targetId, loadWorkspace]);
 
   const addProviderAccount = useCallback(
-    async (driver: T3CodeDriverKind, accountId: string) => {
+    async (driver: T3CodeAccountDriverKind, accountId: string) => {
       const target = getDefaultProvider(activeWorkspace, driver);
       const hasAccounts = activeWorkspace?.providerInstances.some(
         (row) => row.driver === driver && (row.boundAccountId || row.boundAccountEmail || !row.isBuiltinDefault),
       );
-      const useDefault = !hasAccounts && !target?.boundAccountId && !target?.boundAccountEmail;
+      const occupiedByOtherDriver = activeWorkspace?.providerInstances.some(
+        (row) => row.instanceId === driver && row.driver !== driver,
+      );
+      const useDefault = !occupiedByOtherDriver && !hasAccounts && !target?.boundAccountId && !target?.boundAccountEmail && !target?.hasCustomRouting;
       const instanceId = useDefault ? driver : makeProviderSlug(driver);
       const account = getAccountsForDriver(activeWorkspace, driver).find((row) => row.id === accountId);
       setBusyInstanceId(instanceId);
@@ -338,6 +354,7 @@ export function useT3codeWorkspaceController() {
   );
 
   const switchProviderAccount = useCallback(async (instance: T3CodeProviderInstanceView, accountId: string) => {
+    if (!isAccountBindableDriver(instance.driver) || instance.hasCustomRouting) return;
     setBusyInstanceId(instance.instanceId);
     setMessage(null);
     const request = ++sequence.current;
@@ -357,7 +374,7 @@ export function useT3codeWorkspaceController() {
   }, [targetId, loadWorkspace]);
 
   const promoteProviderAccount = useCallback(async (instance: T3CodeProviderInstanceView) => {
-    if (busyInstanceId || restarting || !instance.boundAccountId) return;
+    if (busyInstanceId || restarting || !instance.boundAccountId || instance.hasCustomRouting) return;
     setBusyInstanceId(instance.instanceId);
     setMessage(null);
     const request = ++sequence.current;
@@ -377,14 +394,59 @@ export function useT3codeWorkspaceController() {
     }
   }, [busyInstanceId, restarting, targetId, loadWorkspace]);
 
+  const toggleProviderEnabled = useCallback(async (instance: T3CodeProviderInstanceView) => {
+    if (busyInstanceId || restarting) return;
+    setBusyInstanceId(instance.instanceId);
+    setMessage(null);
+    const request = ++sequence.current;
+    try {
+      const result = await service.setT3codeProviderInstanceEnabled({
+        t3InstanceId: targetId === DEFAULT_T3_INSTANCE ? null : targetId,
+        instanceId: instance.instanceId,
+        rawDriver: instance.rawDriver ?? null,
+        enabled: !instance.enabled,
+      });
+      if (request === sequence.current) setWorkspace(result.workspace);
+      else void loadWorkspace(targetId, true);
+      if (result.restartRequired) setRemovalPendingAt(Date.now());
+      setMessage({ tone: 'success', text: result.message });
+    } catch (error) {
+      setMessage({ tone: 'error', text: String(error) });
+    } finally {
+      setBusyInstanceId(null);
+    }
+  }, [busyInstanceId, restarting, targetId, loadWorkspace]);
+
+  const renameProviderInstance = useCallback(async (instance: T3CodeProviderInstanceView, displayName: string) => {
+    setBusyInstanceId(instance.instanceId);
+    setMessage(null);
+    const request = ++sequence.current;
+    try {
+      const result = await service.renameT3codeProviderInstance({
+        t3InstanceId: targetId === DEFAULT_T3_INSTANCE ? null : targetId,
+        instanceId: instance.instanceId,
+        rawDriver: instance.rawDriver ?? null,
+        displayName,
+      });
+      if (request === sequence.current) setWorkspace(result.workspace);
+      else void loadWorkspace(targetId, true);
+      setMessage({ tone: 'success', text: result.message });
+    } finally {
+      setBusyInstanceId(null);
+    }
+  }, [targetId, loadWorkspace]);
+
   const removeProviderInstance = useCallback(async (instance: T3CodeProviderInstanceView) => {
     setBusyInstanceId(instance.instanceId);
     setMessage(null);
     try {
+      if (!instance.entryRevision) throw new Error(t('t3code.providerWorkspace.switchTargetChanged'));
       const result = await service.removeT3codeProviderInstance({
+        entryRevision: instance.entryRevision,
         t3InstanceId: targetId === DEFAULT_T3_INSTANCE ? null : targetId,
         instanceId: instance.instanceId,
         cockpitAccountId: instance.boundAccountId ?? null,
+        rawDriver: instance.rawDriver ?? null,
       });
       setWorkspace(result.workspace);
       if (result.restartRequired) setRemovalPendingAt(Date.now());
@@ -392,7 +454,7 @@ export function useT3codeWorkspaceController() {
     } finally {
       setBusyInstanceId(null);
     }
-  }, [targetId]);
+  }, [targetId, t]);
 
   return {
     targetId,
@@ -424,6 +486,8 @@ export function useT3codeWorkspaceController() {
     addProviderAccount,
     switchProviderAccount,
     promoteProviderAccount,
+    toggleProviderEnabled,
+    renameProviderInstance,
     removeProviderInstance,
   };
 }

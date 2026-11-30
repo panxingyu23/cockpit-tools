@@ -6,7 +6,7 @@ import type {
   QuotaCategoryGroup,
 } from './codebuddy-suite';
 
-export type T3CodeDriverKind =
+export type T3CodeAccountDriverKind =
   | 'codex'
   | 'antigravity'
   | 'claudeAgent'
@@ -18,6 +18,17 @@ export type T3CodeDriverKind =
   | 'minimaxcode'
   | 'qoder'
   | 'qoder_cn';
+
+export type T3CodeCliDriverKind =
+  | 'opencode'
+  | 'pi'
+  | 'acpRegistry'
+  | 'cursor'
+  | 'kiro'
+  | 'muse'
+  | 'fx';
+
+export type T3CodeDriverKind = T3CodeAccountDriverKind | T3CodeCliDriverKind;
 
 export interface T3CodeAccount extends CodebuddySuiteAccountBase {
   user_id?: string;
@@ -65,7 +76,7 @@ export interface T3CodeAntigravityQuotaGroup {
 
 export interface T3CodeBindableAccountView {
   id: string;
-  driver: T3CodeDriverKind;
+  driver: T3CodeAccountDriverKind;
   email: string;
   displayName?: string;
   planBadge: string;
@@ -99,12 +110,17 @@ export interface T3CodeProviderRuntimeView {
 }
 
 export interface T3CodeProviderInstanceView {
+  entryRevision?: string;
   instanceId: string;
   driver: T3CodeDriverKind;
+  rawDriver?: string;
   displayName: string;
   accentColor?: string;
   enabled: boolean;
   isBuiltinDefault: boolean;
+  presentInSettings?: boolean;
+  hasCustomRouting?: boolean;
+  endpointSummary?: string;
   homePath?: string;
   shadowHomePath?: string;
   authMethod?: string;
